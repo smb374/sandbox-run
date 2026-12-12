@@ -163,7 +163,7 @@ class TestRunner(RunnerCase):
 
     def test_overlay_rw_ro_and_sockets(self) -> None:
         proc = self.run_runner(
-            "--rw", "out", "--rw", "~/w", "--ro", "/abs", "--", "true",
+            "--containers", "--rw", "out", "--rw", "~/w", "--ro", "/abs", "--", "true",
             FAKE_SOCKETS='["/run/user/1000/bus"]',
         )  # fmt: skip
         self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -183,6 +183,22 @@ class TestRunner(RunnerCase):
         self.assertFalse(os.path.exists(overlay_path))
         self.assertTrue(run["argv"][run["argv"].index("--socket") + 1].isdigit())
         self.assertEqual(run["argv"][-2:], ["--", "true"])
+        self.rec.unlink()
+        proc = self.run_runner(
+            "--", "true",
+            FAKE_SOCKETS='["/run/user/1000/bus"]', XDG_RUNTIME_DIR="/run/user/1000",
+        )  # fmt: skip
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            self.records()[1]["overlay"]["network"]["supervisorSockets"],
+            [
+                "/run/user/1000/bus",
+                "/run/user/1000/podman/podman.sock",
+                "/run/podman",
+                "/run/docker.sock",
+                "/var/run/docker.sock",
+            ],
+        )
 
     def test_exit_code_signal_128(self) -> None:
         self.assertEqual(
@@ -339,9 +355,17 @@ class TestLive(unittest.TestCase):
         self.work = self.tmp / "work"
         self.work.mkdir()
 
-    def sh(self, script: str) -> subprocess.CompletedProcess[str]:
+    def sh(self, script: str, *flags: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [sys.executable, str(ROOT / "sandbox_run.py"), "--", "sh", "-c", script],
+            [
+                sys.executable,
+                str(ROOT / "sandbox_run.py"),
+                *flags,
+                "--",
+                "sh",
+                "-c",
+                script,
+            ],
             env=self.env,
             cwd=self.work,
             capture_output=True,
@@ -367,13 +391,15 @@ class TestLive(unittest.TestCase):
         script = f"{sys.executable} -c \"import socket; s=socket.socket(socket.AF_UNIX); s.connect('{path}')\""
         self.assertNotEqual(self.sh(script).returncode, 0)
 
-    @unittest.skip("container sockets are added by the --containers ticket (#4)")
     def test_live_podman_socket_blocked(self) -> None:
         sock = os.path.join(
             os.environ.get("XDG_RUNTIME_DIR", ""), "podman", "podman.sock"
         )
+        if not os.path.exists(sock):
+            self.skipTest("no podman socket")
         script = f"{sys.executable} -c \"import socket; s=socket.socket(socket.AF_UNIX); s.connect('{sock}')\""
         self.assertNotEqual(self.sh(script).returncode, 0)
+        self.assertEqual(self.sh(script, "--containers").returncode, 0)
 
 
 if __name__ == "__main__":

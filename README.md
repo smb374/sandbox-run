@@ -5,13 +5,14 @@ A wrapper for landstrp
 
 ```text
 sandbox-run [--rw DIR] [--ro DIR] [--sandbox-policy FILE]
-            [--sandbox-profile NAME] [--sandbox-log FILE] [--no-sandbox] -- CMD [ARGS...]
+            [--sandbox-profile NAME] [--sandbox-log FILE] [--containers] [--no-sandbox] -- CMD [ARGS...]
 ```
 
 - `--rw DIR`: allow writes to DIR. `--ro DIR`: allow reads of DIR. Relative paths resolve against the cwd. `~` paths stay as they are.
 - `--sandbox-policy FILE`: add a policy file. Later files win for single values.
 - `--sandbox-profile NAME`: add `$XDG_CONFIG_HOME/landstrip/NAME.json` (default `~/.config/landstrip/`). NAME has no path separator.
 - `--sandbox-log FILE`: append each landstrip report as one JSON line to FILE.
+- `--containers`: allow CMD to connect to the container sockets `$XDG_RUNTIME_DIR/podman/podman.sock`, `/run/podman`, `/run/docker.sock`, and `/var/run/docker.sock`. Without it, these connects are blocked.
 - `--no-sandbox`: run CMD directly. The runner also does this when `LANDSTRIP_SANDBOXED=1` is set.
 - Both `--flag VALUE` and `--flag=VALUE` work. A usage error exits with code 2.
 

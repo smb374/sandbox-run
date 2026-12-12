@@ -20,7 +20,7 @@ from typing import IO, Any
 
 USAGE = (
     "usage: sandbox-run [--rw DIR] [--ro DIR] [--sandbox-policy FILE]"
-    " [--sandbox-profile NAME] [--sandbox-log FILE] [--no-sandbox] -- CMD [ARGS...]"
+    " [--sandbox-profile NAME] [--sandbox-log FILE] [--containers] [--no-sandbox] -- CMD [ARGS...]"
 )
 VALUE_FLAGS = {
     "--rw": "rw",
@@ -52,6 +52,7 @@ class Options:
     policies: list[str] = field(default_factory=list)
     profiles: list[str] = field(default_factory=list)
     log: str | None = None
+    containers: bool = False
     no_sandbox: bool = False
     cmd: list[str] = field(default_factory=list)
 
@@ -67,6 +68,9 @@ def parse_args(argv: list[str]) -> Options:
             break
         if arg == "--no-sandbox":
             opts.no_sandbox = True
+            continue
+        if arg == "--containers":
+            opts.containers = True
             continue
         flag, eq, value = arg.partition("=")
         if flag not in VALUE_FLAGS:
@@ -127,6 +131,12 @@ def resolve_supervisor_sockets(landstrip: str, files: list[str]) -> list[str]:
     except (ValueError, KeyError, TypeError, AttributeError) as e:
         raise RunnerError(f"unexpected landstrip resolve output: {e!r}") from e
     return list(sockets)
+
+
+def container_sockets(env: dict[str, str]) -> list[str]:
+    runtime = env.get("XDG_RUNTIME_DIR")
+    podman = [os.path.join(runtime, "podman", "podman.sock")] if runtime else []
+    return [*podman, "/run/podman", "/run/docker.sock", "/var/run/docker.sock"]
 
 
 def build_overlay(
@@ -259,6 +269,8 @@ def bus_proxy(env: dict[str, str], tmp: str) -> Iterator[str | None]:
 def run_sandboxed(opts: Options, landstrip: str, env: dict[str, str]) -> int:
     files = policy_files(opts, env)
     sockets = resolve_supervisor_sockets(landstrip, files)
+    if not opts.containers:
+        sockets += container_sockets(env)
     with (
         tempfile.TemporaryDirectory(prefix="landstrip-run-") as tmp,
         bus_proxy(env, tmp) as bus,
