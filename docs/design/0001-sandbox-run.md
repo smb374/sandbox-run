@@ -2,13 +2,13 @@
 status: draft
 created: 2026-12-12
 updated: 2026-12-12
-revision: 1
+revision: 2
 synced_with:
 ---
 
 # sandbox-run
 
-This document defines `sandbox-run`: a Python runner that starts a command under landstrip with a policy, a session-bus proxy, and a monitor. It also defines the policies, the agent shims, and the installer. Decisions (D1 to D17) are in [Decisions](#decisions). Terms are in `GLOSSARY.md`.
+This document defines `sandbox-run`: a Python runner that starts a command under landstrip with a policy, a session-bus proxy, and a monitor. It also defines the policies, the agent shims, and the installer. Decisions (D1 to D17) are in [Decisions](#decisions). The reasons for D1, D4, and D11 are in [ADR 0001](../adr/0001-landstrip-over-nono.md), [ADR 0002](../adr/0002-allow-all-unix-sockets-with-own-bus-proxy.md), and [ADR 0003](../adr/0003-installer-pulls-from-main.md). Terms are in `GLOSSARY.md`.
 
 `synced_with` is the last commit whose code agrees with this document. It is empty until code exists. To find changes that can make it stale, run `git log <synced_with>.. -- sandbox_run.py install.sh policies tests`.
 
@@ -48,6 +48,9 @@ pi [runner flags mixed with pi flags]   # shim: exec sandbox-run --wrap "$0" --s
 - The `--sandbox-*` prefix avoids collisions with agent flags. `--rw` and `--ro` keep today's meaning.
 - No `--no-wayland`, no `--podman` (D4, D14).
 - A usage error exits with code 2.
+- Both `--flag VALUE` and `--flag=VALUE` work. In wrapper mode, `--` ends the runner flags: all later args go to the agent.
+- `--sandbox-profile NAME`: NAME has no path separator and is not `.` or `..`. Otherwise it is a usage error.
+- Exit code: the child's code, or 128 plus the signal number if a signal ended it. 127 for a missing landstrip. 1 for a runner error, such as a failed `landstrip resolve` or spawn. The runner never falls back to an unsandboxed run.
 
 ## Run flow
 
@@ -106,6 +109,7 @@ Tests use stdlib `unittest` (D9).
 - Nesting guard: `LANDSTRIP_SANDBOXED=1` and `--no-sandbox` exec directly.
 - Proxy: missing `xdg-dbus-proxy` gives a warning and no `DBUS_SESSION_BUS_ADDRESS` in the child env.
 - Missing landstrip: exit 127.
+- Live tests copy `policies/*.json` into a temp dir and set `XDG_CONFIG_HOME` to it for the child.
 - Live (skipped without `landstrip`): the base policy denies `.env` write and read. A `.env` created after start is denied. A podman socket connect fails. A connect to the real session bus fails. `--containers` allows a podman socket connect when the socket exists.
 - `install.sh`: shellcheck. A dry run with `SANDBOX_RUN_REF` set to a local branch is optional.
 
@@ -132,17 +136,17 @@ All decisions are settled (user confirmed, 2026-12-12).
 
 | ID | Decision | Reason |
 | --- | --- | --- |
-| D1 | Keep landstrip. Do not switch to nono. | On Linux, nono refuses to start when a deny path is inside an allowed directory ([#384](https://github.com/nolabs-ai/nono/discussions/384), [#1592](https://github.com/nolabs-ai/nono/discussions/1592)). The base policy needs that pattern: `**/.env`, `.git/hooks`, `.git/config` under writable `.`, and `~/.gnupg/private-keys-v1.d` under writable `~/.gnupg`. landstrip checks literal and glob denials at access time, so it also covers files created after start (landstrip(1), POLICY, Filesystem). Accepted cost: landstrip has one main maintainer. |
+| D1 | Keep landstrip. Do not switch to nono. | [ADR 0001](../adr/0001-landstrip-over-nono.md). |
 | D2 | New repo `sandbox-run`, separate from pi-config. | pi-config only runs the installer (D11). The runner, policies, and tests live here. |
 | D3 | Runner: Python 3.10+ stdlib, one file `sandbox_run.py`. Installer: Bash. | Bash would need `socat` and `jq` for the monitor and the overlay. `install.sh` is download, `sha256sum` (landstrip only), `tar`, and `cp`, and needs no Python before the runner exists. |
-| D4 | Do not gate Unix sockets. Block container sockets and the raw session bus. | `allowAllUnixSockets: true` removes the per-tool socket list (S4). Container sockets let a process start a container that mounts `$HOME`, and `denyRead` does not block `connect` (S1). The runner sets `supervisorSockets` on every run: the landstrip default set (D15) plus container sockets (D14). An explicit list replaces the defaults and turns off the bus proxy of landstrip (`policy.rs`, `SupervisorSocketSet::new`; S2). So the runner starts its own `xdg-dbus-proxy` (Run flow, step 7). With a session bus but no proxy, the child gets no session bus and one warning (D12). It never gets the raw bus. Rejected: leave `supervisorSockets` unset (container escape); drop the session bus (breaks keyring and `gh`); a per-tool `allowUnixSockets` list (the problem we remove). Upstream ask, not blocking: an additive `supervisorSockets`. |
+| D4 | Do not gate Unix sockets. Block container sockets and the raw session bus. | [ADR 0002](../adr/0002-allow-all-unix-sockets-with-own-bus-proxy.md). The runner sets `supervisorSockets` on every run: the landstrip default set (D15) plus container sockets (D14). It starts its own `xdg-dbus-proxy` (Run flow, step 7). With a session bus but no proxy, the child gets no session bus and one warning (D12). |
 | D5 | Monitor over an inherited `socketpair` FD. | No temp listening socket. S3 confirms Ask, Report, and verdict replies. Handling is in [Monitor](#monitor). |
 | D6 | Agent wrappers are shell shims that pass arguments. | The shim is `exec sandbox-run --wrap "$0" --sandbox-profile pi "$@"`. `--wrap PATH` turns on wrapper mode. The target name is the basename of PATH. Runner flags are taken from any position. The real binary is the first `name` on PATH whose realpath is not the shim's realpath. Without this the shim finds itself and loops, also on the nesting-guard path (D8). One flag replaces `--passthrough --wrap-target --self-shim`. `install.sh` writes the pi shim now. The D10 generator writes shims later. |
 | D7 | Policies ship in the repo. Install overwrites them. | `install.sh` copies `policies/*.json` from `main` to `$XDG_CONFIG_HOME/landstrip/` (default `~/.config/landstrip/`). The README says to put per-machine edits in `local.json`. The runner loads `base` and `local` (if present) by default. Other policies load only from arguments. `--sandbox-profile NAME` resolves to `~/.config/landstrip/NAME.json` (D16). Shims pass their own policies as arguments (D6). |
 | D8 | The nesting guard stays. | The runner sets `LANDSTRIP_SANDBOXED=1` for the child. If it is set, or `--no-sandbox` is given, the runner `exec`s the command directly. Nested user namespaces fail otherwise. |
 | D9 | Tests use stdlib `unittest`. | `python3 -m unittest`. One live test group is skipped when `landstrip` is missing ([Test plan](#test-plan)). |
 | D10 | A wrapper generator for more harnesses (claude, codex, and others) is deferred. | Out of scope now. Recorded in `TODO.md`. |
-| D11 | No releases. The installer pulls from `main`. | No tags. `install.sh` downloads `sandbox_run.py` and the policies from the raw URL. A copy, not a symlink. `SANDBOX_RUN_REF` selects another branch or commit for tests. No checksum exists for `sandbox_run.py` or the policies: TLS to GitHub and the state of `main` are the only protection. Keep `main` protected (review before merge). The landstrip binary is verified by SHA-256 from its own release (D16). The base policy protects `~/.local/bin/sandbox-run`, `~/.local/bin/landstrip`, and `~/.config/landstrip` from writes. `pi.json` protects the pi shim. pi-config cannot check a SHA-256 of `install.sh`, because the file changes with each commit. |
+| D11 | No releases. The installer pulls from `main`. | [ADR 0003](../adr/0003-installer-pulls-from-main.md). `install.sh` copies `sandbox_run.py` (a copy, not a symlink) and the policies. `SANDBOX_RUN_REF` selects another branch or commit for tests. The base policy protects `~/.local/bin/sandbox-run`, `~/.local/bin/landstrip`, and `~/.config/landstrip` from writes. `pi.json` protects the pi shim. |
 | D12 | Missing dependencies. | `xdg-dbus-proxy` missing: warn. The message names the package and says that keyring tools will not work. The README documents it. `landstrip` missing at run time: exit 127 with an install hint. Never run unsandboxed as a fallback. |
 | D13 | `base.json` allows `/dev/tty` writes. | Added to `allowWrite` next to `/dev/pts`. It removes a denial report on each run. |
 | D14 | `--containers` replaces `--podman`. | One flag removes all container sockets from the blocked list: `$XDG_RUNTIME_DIR/podman`, `/run/podman`, `/run/docker.sock`, `/var/run/docker.sock`. `--no-wayland` is removed (D4). |
