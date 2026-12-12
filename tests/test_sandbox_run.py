@@ -20,7 +20,11 @@ import sandbox_run  # noqa: E402
 FAKE_LANDSTRIP = f"""#!{sys.executable}
 import json, os, signal, sys
 
-rec = {{"argv": sys.argv[1:], "sandboxed": os.environ.get("LANDSTRIP_SANDBOXED")}}
+rec = {{
+    "argv": sys.argv[1:],
+    "sandboxed": os.environ.get("LANDSTRIP_SANDBOXED"),
+    "dbus": os.environ.get("DBUS_SESSION_BUS_ADDRESS"),
+}}
 if sys.argv[1] == "resolve":
     if os.environ.get("FAKE_RESOLVE_FAIL"):
         print("boom", file=sys.stderr)
@@ -190,6 +194,63 @@ class TestRunner(RunnerCase):
         self.assertIn("resolve failed", proc.stderr)
 
 
+class TestBusProxy(RunnerCase):
+    def fake_proxy(self) -> Path:
+        """Install a fake proxy. It records argv, makes the socket, and logs SIGTERM."""
+        marker = self.tmp / "proxy-started"
+        self.proxy_term = self.tmp / "proxy-term"
+        fake = self.bin / "xdg-dbus-proxy"
+        fake.write_text(
+            f"#!{sys.executable}\n"
+            "import json, signal, sys, time\n"
+            f"def term(*_):\n    open({str(self.proxy_term)!r}, 'w').close()\n    sys.exit(0)\n"
+            "signal.signal(signal.SIGTERM, term)\n"
+            f"json.dump(sys.argv[1:], open({str(marker)!r}, 'w'))\n"
+            "open(sys.argv[2], 'w').close()\n"
+            "time.sleep(30)\n"
+        )
+        fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+        return marker
+
+    def test_proxy_starts_and_child_gets_private_bus(self) -> None:
+        marker = self.fake_proxy()
+        raw = "unix:path=/nonexistent/raw-bus"
+        proc = self.run_runner("--", "true", DBUS_SESSION_BUS_ADDRESS=raw)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        upstream, private, *flags = json.loads(marker.read_text())
+        self.assertEqual(upstream, raw)
+        self.assertEqual(flags, ["--filter", "--talk=org.freedesktop.secrets"])
+        self.assertEqual(self.records()[1]["dbus"], f"unix:path={private}")
+        self.assertNotEqual(self.records()[1]["dbus"], raw)
+
+    def test_proxy_stopped_on_exit(self) -> None:
+        self.fake_proxy()
+        proc = self.run_runner(
+            "--", "true", DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent/raw-bus"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(self.proxy_term.exists())
+
+    def test_proxy_missing_warns_and_unsets_bus(self) -> None:
+        raw = "unix:path=/nonexistent/raw-bus"
+        proc = self.run_runner("--", "true", DBUS_SESSION_BUS_ADDRESS=raw)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(proc.stderr.strip().splitlines()), 1)
+        self.assertIn("xdg-dbus-proxy", proc.stderr)
+        self.assertIn("keyring", proc.stderr)
+        self.assertIsNone(self.records()[1]["dbus"])
+        self.assertNotIn(raw, proc.stderr)
+
+    def test_no_upstream_bus_no_proxy(self) -> None:
+        marker = self.fake_proxy()
+        proc = self.run_runner("--", "true")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(proc.stderr.strip().splitlines()), 1)
+        self.assertIn("session bus", proc.stderr)
+        self.assertFalse(marker.exists())
+        self.assertIsNone(self.records()[1]["dbus"])
+
+
 class TestMonitor(unittest.TestCase):
     def start(
         self, log: str | None = None
@@ -294,6 +355,17 @@ class TestLive(unittest.TestCase):
         self.assertNotEqual(self.sh("echo x >> .env").returncode, 0)
         self.assertNotEqual(self.sh("cat .env").returncode, 0)
         self.assertEqual((self.work / ".env").read_text(), "SECRET=1")
+
+    def test_live_session_bus_connect_fails(self) -> None:
+        raw = os.environ.get("DBUS_SESSION_BUS_ADDRESS", "")
+        path = (
+            raw.split("=", 1)[1].split(",")[0] if raw.startswith("unix:path=") else ""
+        )
+        path = path or os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), "bus")
+        if not os.path.exists(path):
+            self.skipTest("no real session bus")
+        script = f"{sys.executable} -c \"import socket; s=socket.socket(socket.AF_UNIX); s.connect('{path}')\""
+        self.assertNotEqual(self.sh(script).returncode, 0)
 
     @unittest.skip("container sockets are added by the --containers ticket (#4)")
     def test_live_podman_socket_blocked(self) -> None:

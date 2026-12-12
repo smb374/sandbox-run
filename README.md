@@ -19,4 +19,6 @@ Policies merge in this order: `base`, the `--sandbox-profile` names, `local` (if
 
 Put per-machine policy edits in `$XDG_CONFIG_HOME/landstrip/local.json`. The installer overwrites `base.json` and never touches `local.json`.
 
+The runner starts `xdg-dbus-proxy` (a runtime dependency; install the `xdg-dbus-proxy` package) with `--filter --talk=org.freedesktop.secrets` on a private socket and gives CMD that socket as `DBUS_SESSION_BUS_ADDRESS`. CMD never gets the raw session bus. If there is no session bus, or `xdg-dbus-proxy` is missing or does not start, CMD gets no `DBUS_SESSION_BUS_ADDRESS`, the runner warns once on stderr, and keyring tools will not work.
+
 Exit code: the exit code of CMD, or 128 plus the signal number if a signal ended it. 127 if `landstrip` is not found on PATH or in `~/.local/bin`. 1 for a runner error. The runner never runs CMD unsandboxed as a fallback.

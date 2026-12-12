@@ -12,6 +12,9 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import IO, Any
 
@@ -30,6 +33,8 @@ INSTALL_HINT = (
     "sandbox-run: landstrip not found on PATH or in ~/.local/bin."
     " Install it from https://github.com/smb374/sandbox-run (install.sh)."
 )
+
+PROXY_WAIT_SECONDS = 5
 
 
 class UsageError(Exception):
@@ -192,10 +197,76 @@ def exit_code(returncode: int) -> int:
     return 128 - returncode if returncode < 0 else returncode
 
 
+def bus_upstream(env: dict[str, str]) -> str | None:
+    addr = env.get("DBUS_SESSION_BUS_ADDRESS")
+    if addr:
+        return addr
+    path = os.path.join(env.get("XDG_RUNTIME_DIR", ""), "bus")
+    if env.get("XDG_RUNTIME_DIR") and os.path.exists(path):
+        return f"unix:path={path}"
+    return None
+
+
+@contextmanager
+def bus_proxy(env: dict[str, str], tmp: str) -> Iterator[str | None]:
+    """Yield the child's session bus address, or None when the child gets no bus."""
+    upstream = bus_upstream(env)
+    if upstream is None:
+        print(
+            "sandbox-run: warning: no session bus found; the child gets none.",
+            file=sys.stderr,
+        )
+        yield None
+        return
+    exe = shutil.which("xdg-dbus-proxy", path=env.get("PATH"))
+    if exe is None:
+        print(
+            "sandbox-run: warning: xdg-dbus-proxy not found (install the"
+            " xdg-dbus-proxy package); keyring tools will not work.",
+            file=sys.stderr,
+        )
+        yield None
+        return
+    private = os.path.join(tmp, "bus")
+    proc = subprocess.Popen(
+        [exe, upstream, private, "--filter", "--talk=org.freedesktop.secrets"],
+        env=env,
+    )
+    try:
+        deadline = time.monotonic() + PROXY_WAIT_SECONDS
+        while not os.path.exists(private) and proc.poll() is None:
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.05)
+        if os.path.exists(private):
+            yield f"unix:path={private}"
+        else:
+            print(
+                "sandbox-run: warning: xdg-dbus-proxy did not start; keyring"
+                " tools will not work.",
+                file=sys.stderr,
+            )
+            yield None
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+
 def run_sandboxed(opts: Options, landstrip: str, env: dict[str, str]) -> int:
     files = policy_files(opts, env)
     sockets = resolve_supervisor_sockets(landstrip, files)
-    with tempfile.TemporaryDirectory(prefix="landstrip-run-") as tmp:
+    with (
+        tempfile.TemporaryDirectory(prefix="landstrip-run-") as tmp,
+        bus_proxy(env, tmp) as bus,
+    ):
+        child_env = {**env, "LANDSTRIP_SANDBOXED": "1"}
+        child_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+        if bus is not None:
+            child_env["DBUS_SESSION_BUS_ADDRESS"] = bus
         overlay = os.path.join(tmp, "overlay.json")
         with open(overlay, "w") as f:
             json.dump(build_overlay(opts, sockets, os.getcwd()), f)
@@ -207,7 +278,7 @@ def run_sandboxed(opts: Options, landstrip: str, env: dict[str, str]) -> int:
             proc = subprocess.Popen(
                 [*args, "--", *opts.cmd],
                 pass_fds=(theirs.fileno(),),
-                env={**env, "LANDSTRIP_SANDBOXED": "1"},
+                env=child_env,
             )
         except OSError as e:
             raise RunnerError(f"failed to start landstrip: {e}") from e
