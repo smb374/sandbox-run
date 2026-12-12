@@ -118,8 +118,61 @@ class TestArgs(unittest.TestCase):
                 with self.assertRaises(sandbox_run.UsageError):
                     sandbox_run.parse_args(["--sandbox-profile", name, "--", "x"])
 
+    def test_arg_wrap_passthrough(self) -> None:
+        opts = sandbox_run.parse_args(
+            ["-p", "--rw", "a", "--wrap", "/s/pi", "x", "--sandbox-profile=pi",
+             "--", "--rw", "b"]
+        )  # fmt: skip
+        self.assertEqual(opts.wrap, "/s/pi")
+        self.assertEqual(opts.rw, ["a"])
+        self.assertEqual(opts.profiles, ["pi"])
+        self.assertEqual(opts.cmd, ["-p", "x", "--rw", "b"])
+        self.assertEqual(sandbox_run.parse_args(["--wrap=/s/pi"]).wrap, "/s/pi")
+
+    def test_arg_wrap_missing_value(self) -> None:
+        for argv in (["--wrap"], ["--wrap", "/s/pi", "--rw"]):
+            with self.subTest(argv=argv):
+                with self.assertRaises(sandbox_run.UsageError):
+                    sandbox_run.parse_args(argv)
+
 
 class TestRunner(RunnerCase):
+    def make_shim_and_real(self) -> Path:
+        shim_dir = self.tmp / "shimbin"
+        real_dir = self.tmp / "realbin"
+        shim_dir.mkdir()
+        real_dir.mkdir()
+        shim = shim_dir / "pi"
+        shim.write_text("#!/bin/sh\nexit 99\n")
+        shim.chmod(0o755)
+        real = real_dir / "pi"
+        real.write_text(f"#!{sys.executable}\nimport sys; print(sys.argv[1:])\n")
+        real.chmod(0o755)
+        link_dir = self.tmp / "linkbin"
+        link_dir.mkdir()
+        (link_dir / "pi").symlink_to(shim)
+        return shim
+
+    def test_wrap_finds_real_binary_skipping_shim(self) -> None:
+        shim = self.make_shim_and_real()
+        path = os.pathsep.join(
+            [str(self.tmp / "linkbin"), str(shim.parent), str(self.tmp / "realbin")]
+        )
+        proc = self.run_runner(
+            "--wrap", str(shim), "--no-sandbox", "-x", "--", "--rw", PATH=path
+        )
+        self.assertEqual(proc.stdout.strip(), "['-x', '--rw']", proc.stderr)
+        self.assertFalse(self.rec.exists())
+        proc = self.run_runner(
+            "--wrap", str(shim), "y", PATH=str(shim.parent), LANDSTRIP_SANDBOXED="1"
+        )
+        self.assertEqual(proc.returncode, 127)
+        self.assertIn("real binary not found", proc.stderr)
+        proc = self.run_runner(
+            "--wrap", str(shim), "y", PATH=path, LANDSTRIP_SANDBOXED="1"
+        )
+        self.assertEqual(proc.stdout.strip(), "['y']", proc.stderr)
+
     def test_nesting_guard_execs_directly(self) -> None:
         cmd = [sys.executable, "-c", "print('direct')"]
         for args, env in (

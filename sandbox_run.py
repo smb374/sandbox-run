@@ -20,7 +20,8 @@ from typing import IO, Any
 
 USAGE = (
     "usage: sandbox-run [--rw DIR] [--ro DIR] [--sandbox-policy FILE]"
-    " [--sandbox-profile NAME] [--sandbox-log FILE] [--containers] [--no-sandbox] -- CMD [ARGS...]"
+    " [--sandbox-profile NAME] [--sandbox-log FILE] [--containers] [--no-sandbox] -- CMD [ARGS...]\n"
+    "       sandbox-run --wrap SHIM_PATH [runner flags and agent args]"
 )
 VALUE_FLAGS = {
     "--rw": "rw",
@@ -28,6 +29,7 @@ VALUE_FLAGS = {
     "--sandbox-policy": "policies",
     "--sandbox-profile": "profiles",
     "--sandbox-log": "log",
+    "--wrap": "wrap",
 }
 INSTALL_HINT = (
     "sandbox-run: landstrip not found on PATH or in ~/.local/bin."
@@ -54,17 +56,28 @@ class Options:
     log: str | None = None
     containers: bool = False
     no_sandbox: bool = False
+    wrap: str | None = None
     cmd: list[str] = field(default_factory=list)
+
+
+def is_wrapper_mode(argv: list[str]) -> bool:
+    for arg in argv:
+        if arg == "--":
+            return False
+        if arg == "--wrap" or arg.startswith("--wrap="):
+            return True
+    return False
 
 
 def parse_args(argv: list[str]) -> Options:
     opts = Options()
+    wrapper = is_wrapper_mode(argv)
     i = 0
     while i < len(argv):
         arg = argv[i]
         i += 1
         if arg == "--":
-            opts.cmd = argv[i:]
+            opts.cmd.extend(argv[i:])
             break
         if arg == "--no-sandbox":
             opts.no_sandbox = True
@@ -74,6 +87,9 @@ def parse_args(argv: list[str]) -> Options:
             continue
         flag, eq, value = arg.partition("=")
         if flag not in VALUE_FLAGS:
+            if wrapper:
+                opts.cmd.append(arg)
+                continue
             raise UsageError(f"unexpected argument: {arg}")
         if not eq:
             if i >= len(argv):
@@ -81,17 +97,31 @@ def parse_args(argv: list[str]) -> Options:
             value = argv[i]
             i += 1
         attr = VALUE_FLAGS[flag]
-        if attr == "log":
-            opts.log = value
+        if attr in ("log", "wrap"):
+            setattr(opts, attr, value)
             continue
         if attr == "profiles" and (
             not value or value in (".", "..") or "/" in value or os.sep in value
         ):
             raise UsageError(f"invalid profile name: {value!r}")
         getattr(opts, attr).append(value)
-    if not opts.cmd:
+    if not opts.cmd and not wrapper:
         raise UsageError("missing command after --")
     return opts
+
+
+def find_real_binary(shim: str, env: dict[str, str] | os._Environ[str]) -> str | None:
+    name = os.path.basename(shim)
+    shim_real = os.path.realpath(shim)
+    for d in env.get("PATH", "").split(os.pathsep):
+        candidate = os.path.join(d or ".", name)
+        if (
+            os.path.isfile(candidate)
+            and os.access(candidate, os.X_OK)
+            and os.path.realpath(candidate) != shim_real
+        ):
+            return candidate
+    return None
 
 
 def find_landstrip() -> str | None:
@@ -314,6 +344,15 @@ def main(argv: list[str] | None = None) -> int:
     except UsageError as e:
         print(f"sandbox-run: {e}\n{USAGE}", file=sys.stderr)
         return 2
+    if opts.wrap is not None:
+        real = find_real_binary(opts.wrap, os.environ)
+        if real is None:
+            name = os.path.basename(opts.wrap)
+            print(
+                f"sandbox-run: real binary not found on PATH: {name}", file=sys.stderr
+            )
+            return 127
+        opts.cmd = [real, *opts.cmd]
     if opts.no_sandbox or os.environ.get("LANDSTRIP_SANDBOXED") == "1":
         try:
             os.execvp(opts.cmd[0], opts.cmd)

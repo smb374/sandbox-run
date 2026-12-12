@@ -1,0 +1,34 @@
+{
+  "filesystem": {
+    "allowWrite": [
+      "~/.pi/agent",
+      "~/.pi/agent/extensions/pi-permission-system/logs"
+    ],
+    "denyWrite": [
+      "~/.pi/agent/extensions"
+    ],
+    "denyWriteAlways": [
+      "~/.pi/agent/extensions/pi-permission-system/config.json",
+      "~/.pi/agent/extensions/pi-permission-system/config.local.json",
+      "~/.pi/agent/extensions/dcg",
+      "~/.pi/agent/agents",
+      "~/.pi/agent/AGENTS.md",
+      "~/.pi/agent/skills",
+      "~/.pi/agent/scripts",
+      "~/.pi/agent/templates",
+      "~/.pi/agent/profiles",
+      "~/.pi/agent/themes",
+      "~/.pi/agent/mcp.json",
+      "~/.pi/agent/subagents.json",
+      "~/.pi/agent/.git",
+      "~/.agents/skills",
+      "~/.local/bin/pi",
+      "~/.local/bin/sandbox-run",
+      "~/.local/bin/landstrip",
+      "~/.local/bin/dcg"
+    ]
+  },
+  "network": {
+    "allowAllUnixSockets": true
+  }
+}

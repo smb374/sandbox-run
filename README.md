@@ -14,6 +14,7 @@ sandbox-run [--rw DIR] [--ro DIR] [--sandbox-policy FILE]
 - `--sandbox-log FILE`: append each landstrip report as one JSON line to FILE.
 - `--containers`: allow CMD to connect to the container sockets `$XDG_RUNTIME_DIR/podman/podman.sock`, `/run/podman`, `/run/docker.sock`, and `/var/run/docker.sock`. Without it, these connects are blocked.
 - `--no-sandbox`: run CMD directly. The runner also does this when `LANDSTRIP_SANDBOXED=1` is set.
+- `--wrap SHIM_PATH`: wrapper mode, used by shims (`exec sandbox-run --wrap "$0" --sandbox-profile pi "$@"`). Runner flags are taken from any position before `--`; `--` ends them. All other args go to the agent unchanged. The agent is the first `basename(SHIM_PATH)` on PATH whose realpath differs from the shim's. No `-- CMD` is needed.
 - Both `--flag VALUE` and `--flag=VALUE` work. A usage error exits with code 2.
 
 Policies merge in this order: `base`, the `--sandbox-profile` names, `local` (if present), the `--sandbox-policy` files.
