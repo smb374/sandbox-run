@@ -12,11 +12,12 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-import sandbox_run  # noqa: E402
+import sandbox_run
 
 FAKE_LANDSTRIP = f"""#!{sys.executable}
 import json, os, signal, sys, time
@@ -99,8 +100,7 @@ class RunnerCase(unittest.TestCase):
             text=True,
             cwd=self.tmp,
         )
-        self.addCleanup(proc.kill)
-        self.addCleanup(proc.communicate)
+        self.addCleanup(lambda: (proc.kill(), proc.communicate(timeout=10)))
         return proc
 
     def wait_for(self, path: Path) -> None:
@@ -251,6 +251,39 @@ class TestRunner(RunnerCase):
         self.assertIn("sandbox log", proc.stderr)
         self.assertEqual([r["kind"] for r in self.records()], ["resolve"])
 
+    def test_log_fifo_exits_1_without_running(self) -> None:
+        fifo = self.tmp / "log"
+        os.mkfifo(fifo)
+        proc = self.run_runner("--sandbox-log", str(fifo), "--", "true")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("sandbox log", proc.stderr)
+        self.assertEqual([r["kind"] for r in self.records()], ["resolve"])
+
+    def test_missing_log_is_created(self) -> None:
+        log = self.tmp / "new.log"
+        proc = self.run_runner("--sandbox-log", str(log), "--", "true")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(log.is_file())
+
+    def test_sigint_ignored_before_any_spawn(self) -> None:
+        seen: list[object] = []
+
+        def fake_resolve(*_: object) -> list[str]:
+            seen.append(signal.getsignal(signal.SIGINT))
+            raise sandbox_run.RunnerError("stop")
+
+        old_int = signal.getsignal(signal.SIGINT)
+        old_term = signal.getsignal(signal.SIGTERM)
+        self.addCleanup(signal.signal, signal.SIGINT, old_int)
+        self.addCleanup(signal.signal, signal.SIGTERM, old_term)
+        opts = sandbox_run.parse_args(["--", "true"])
+        with mock.patch.object(sandbox_run, "resolve_supervisor_sockets", fake_resolve):
+            with self.assertRaises(sandbox_run.RunnerError):
+                sandbox_run.run_sandboxed(opts, "landstrip", {})
+        self.assertNotEqual(seen, [signal.SIG_DFL])
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(callable(seen[0]))
+
     def test_sigterm_forwarded_returns_child_exit_code(self) -> None:
         proc = self.start_runner("--", "true", FAKE_HANG="7")
         self.wait_for(self.rec)
@@ -346,7 +379,6 @@ class TestBusProxy(RunnerCase):
             f"def term(*_):\n    open({str(self.proxy_term)!r}, 'w').close()\n    sys.exit(0)\n"
             "signal.signal(signal.SIGTERM, term)\n"
             f"json.dump(sys.argv[1:], open({str(marker)!r}, 'w'))\n"
-            "time.sleep(float(os.environ.get('FAKE_PROXY_DELAY', '0')))\n"
             "if os.environ.get('FAKE_PROXY_REGULAR'):\n"
             "    open(sys.argv[2], 'w').close()\n"
             "    sys.exit(0)\n"
@@ -375,22 +407,6 @@ class TestBusProxy(RunnerCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(self.proxy_term.exists())
-
-    def test_sigterm_during_proxy_wait_cleans_up(self) -> None:
-        marker = self.fake_proxy()
-        proc = self.start_runner(
-            "--", "true",
-            DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent/raw-bus",
-            FAKE_PROXY_DELAY="20",
-        )  # fmt: skip
-        self.wait_for(marker)
-        private = Path(json.loads(marker.read_text())[1])
-        self.assertTrue(private.parent.is_dir())
-        proc.send_signal(signal.SIGTERM)
-        self.assertEqual(proc.wait(timeout=10), 143)
-        self.assertTrue(self.proxy_term.exists())
-        self.assertFalse(private.parent.exists())
-        self.assertFalse(self.rec.exists() and len(self.records()) > 1)
 
     def test_regular_file_is_not_a_bus_socket(self) -> None:
         run_dir = self.tmp / "run"

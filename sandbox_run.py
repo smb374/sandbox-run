@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import json
 import os
-import secrets
 import shutil
 import signal
 import socket
@@ -219,9 +218,17 @@ def open_log(path: str | None) -> IO[str] | None:
     if not path:
         return None
     try:
-        return open(os.path.expanduser(path), "a")
+        fd = os.open(
+            os.path.expanduser(path),
+            os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK,
+            0o600,
+        )
     except OSError as e:
         raise RunnerError(f"cannot open sandbox log: {e}") from e
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise RunnerError(f"sandbox log is not a regular file: {path}")
+    return os.fdopen(fd, "a")
 
 
 def monitor(sock: socket.socket, log: IO[str] | None, stderr: IO[str]) -> None:
@@ -324,66 +331,16 @@ def bus_proxy(env: dict[str, str], tmp: str) -> Iterator[str | None]:
             proc.wait()
 
 
-def child_pids() -> list[int]:
-    pids: list[int] = []
-    for tid in os.listdir("/proc/self/task"):
-        with open(f"/proc/self/task/{tid}/children") as f:
-            pids += [int(p) for p in f.read().split()]
-    return pids
-
-
-def stop_children() -> None:
-    pids = child_pids()
-    for pid in pids:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-    deadline = time.monotonic() + 2
-    for pid in pids:
-        try:
-            while os.waitpid(pid, os.WNOHANG) == (0, 0):
-                if time.monotonic() > deadline:
-                    os.kill(pid, signal.SIGKILL)
-                    os.waitpid(pid, 0)
-                    break
-                time.sleep(0.02)
-        except (ChildProcessError, ProcessLookupError):
-            pass
-
-
-class TermHandler:
-    """SIGTERM: forward to landstrip once it runs, else clean up and exit 143."""
-
-    def __init__(self) -> None:
-        self.tmp: str | None = None
-        self.landstrip: subprocess.Popen[bytes] | None = None
-
-    def __call__(self, signum: int, _frame: object) -> None:
-        if self.landstrip is not None:
-            self.landstrip.terminate()
-            return
-        stop_children()
-        if self.tmp is not None:
-            shutil.rmtree(self.tmp, ignore_errors=True)
-        os._exit(128 + signum)
-
-
+# shortcut: no guard for a signal during launch (Design 0001, D18).
 def run_sandboxed(opts: Options, landstrip: str, env: dict[str, str]) -> int:
-    term = TermHandler()
-    signal.signal(signal.SIGTERM, term)
+    signal.signal(signal.SIGINT, lambda *_: None)
     files = policy_files(opts, env)
     sockets = resolve_supervisor_sockets(landstrip, files)
     if not opts.containers:
         sockets += container_sockets(env)
-    tmp = os.path.join(tempfile.gettempdir(), f"landstrip-run-{secrets.token_hex(8)}")
-    term.tmp = tmp
-    os.mkdir(tmp, 0o700)
-    try:
+    with tempfile.TemporaryDirectory(prefix="landstrip-run-") as tmp:
         with bus_proxy(env, tmp) as bus:
-            return run_child(opts, landstrip, env, files, sockets, tmp, bus, term)
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+            return run_child(opts, landstrip, env, files, sockets, tmp, bus)
 
 
 def run_child(
@@ -394,7 +351,6 @@ def run_child(
     sockets: list[str],
     tmp: str,
     bus: str | None,
-    term: TermHandler,
 ) -> int:
     child_env = {**env, "LANDSTRIP_SANDBOXED": "1"}
     child_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
@@ -421,10 +377,9 @@ def run_child(
         raise RunnerError(f"failed to start landstrip: {e}") from e
     finally:
         theirs.close()
-    term.landstrip = proc
+    signal.signal(signal.SIGTERM, lambda *_: proc.terminate())
     thread = threading.Thread(target=monitor, args=(ours, log, sys.stderr), daemon=True)
     thread.start()
-    signal.signal(signal.SIGINT, lambda *_: None)
     code = exit_code(proc.wait())
     thread.join(timeout=1)
     ours.close()
