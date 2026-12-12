@@ -1,0 +1,308 @@
+import io
+import json
+import os
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import sandbox_run  # noqa: E402
+
+FAKE_LANDSTRIP = f"""#!{sys.executable}
+import json, os, signal, sys
+
+rec = {{"argv": sys.argv[1:], "sandboxed": os.environ.get("LANDSTRIP_SANDBOXED")}}
+if sys.argv[1] == "resolve":
+    if os.environ.get("FAKE_RESOLVE_FAIL"):
+        print("boom", file=sys.stderr)
+        sys.exit(3)
+    rec["kind"] = "resolve"
+    out = {{"parameters": {{"policy": {{"supervisorSockets": json.loads(os.environ.get("FAKE_SOCKETS", "[]"))}}}}}}
+    sys.stdout.write(json.dumps(out) + "\\0")
+else:
+    rec["kind"] = "run"
+    with open([a for a in sys.argv if a.endswith("overlay.json")][0]) as f:
+        rec["overlay"] = json.load(f)
+with open(os.environ["FAKE_REC"], "a") as f:
+    f.write(json.dumps(rec) + "\\n")
+if rec["kind"] == "run":
+    if os.environ.get("FAKE_SIGNAL"):
+        os.kill(os.getpid(), int(os.environ["FAKE_SIGNAL"]))
+    sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
+"""
+
+
+class RunnerCase(unittest.TestCase):
+    """Runs sandbox_run.py as a subprocess with a fake landstrip on PATH."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        fake = self.bin / "landstrip"
+        fake.write_text(FAKE_LANDSTRIP)
+        fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+        self.config = self.tmp / "config" / "landstrip"
+        self.config.mkdir(parents=True)
+        for name in ("base", "pi"):
+            (self.config / f"{name}.json").write_text("{}")
+        self.rec = self.tmp / "rec.jsonl"
+
+    def run_runner(self, *args: str, **env: str) -> subprocess.CompletedProcess[str]:
+        full_env = {
+            "PATH": f"{self.bin}",
+            "HOME": str(self.tmp),
+            "XDG_CONFIG_HOME": str(self.tmp / "config"),
+            "FAKE_REC": str(self.rec),
+            **env,
+        }
+        return subprocess.run(
+            [sys.executable, str(ROOT / "sandbox_run.py"), *args],
+            env=full_env,
+            capture_output=True,
+            text=True,
+            cwd=self.tmp,
+        )
+
+    def records(self) -> list[dict]:
+        return [json.loads(line) for line in self.rec.read_text().splitlines()]
+
+
+class TestArgs(unittest.TestCase):
+    def test_arg_flags_and_equals(self) -> None:
+        opts = sandbox_run.parse_args(
+            [
+                "--rw", "a", "--rw=b", "--ro", "c", "--sandbox-policy=p.json",
+                "--sandbox-profile", "pi", "--sandbox-log=l.log", "--no-sandbox",
+                "--", "cmd", "--rw", "x",
+            ]
+        )  # fmt: skip
+        self.assertEqual(opts.rw, ["a", "b"])
+        self.assertEqual(opts.ro, ["c"])
+        self.assertEqual(opts.policies, ["p.json"])
+        self.assertEqual(opts.profiles, ["pi"])
+        self.assertEqual(opts.log, "l.log")
+        self.assertTrue(opts.no_sandbox)
+        self.assertEqual(opts.cmd, ["cmd", "--rw", "x"])
+
+    def test_arg_usage_error_exits_2(self) -> None:
+        for argv in (["--rw"], ["--bogus", "--", "x"], ["--rw", "a"], []):
+            with self.subTest(argv=argv):
+                with self.assertRaises(sandbox_run.UsageError):
+                    sandbox_run.parse_args(argv)
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "sandbox_run.py"), "--bogus"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("usage:", proc.stderr)
+
+    def test_arg_bad_profile_name(self) -> None:
+        for name in ("a/b", ".", "..", ""):
+            with self.subTest(name=name):
+                with self.assertRaises(sandbox_run.UsageError):
+                    sandbox_run.parse_args(["--sandbox-profile", name, "--", "x"])
+
+
+class TestRunner(RunnerCase):
+    def test_nesting_guard_execs_directly(self) -> None:
+        cmd = [sys.executable, "-c", "print('direct')"]
+        for args, env in (
+            (["--", *cmd], {"LANDSTRIP_SANDBOXED": "1"}),
+            (["--no-sandbox", "--", *cmd], {}),
+        ):
+            with self.subTest(args=args):
+                proc = self.run_runner(*args, **env)
+                self.assertEqual(proc.stdout.strip(), "direct")
+                self.assertFalse(self.rec.exists())
+
+    def test_missing_landstrip_exits_127(self) -> None:
+        (self.bin / "landstrip").unlink()
+        proc = self.run_runner("--", "true")
+        self.assertEqual(proc.returncode, 127)
+        self.assertIn("landstrip not found", proc.stderr)
+
+    def test_policy_merge_order(self) -> None:
+        (self.config / "local.json").write_text("{}")
+        explicit = self.tmp / "extra.json"
+        explicit.write_text("{}")
+        proc = self.run_runner(
+            "--sandbox-profile", "pi", "--sandbox-policy", str(explicit), "--", "true"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        resolve, run = self.records()
+        expected = [str(self.config / f"{n}.json") for n in ("base", "pi", "local")] + [
+            str(explicit)
+        ]
+        for rec in (resolve, run):
+            ps = [
+                a for i, a in enumerate(rec["argv"]) if i and rec["argv"][i - 1] == "-p"
+            ]
+            self.assertEqual(ps[: len(expected)], expected)
+        self.assertEqual(run["argv"][-2:], ["--", "true"])
+
+    def test_missing_profile_exits_1(self) -> None:
+        proc = self.run_runner("--sandbox-profile", "nope", "--", "true")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("nope.json", proc.stderr)
+
+    def test_overlay_rw_ro_and_sockets(self) -> None:
+        proc = self.run_runner(
+            "--rw", "out", "--rw", "~/w", "--ro", "/abs", "--", "true",
+            FAKE_SOCKETS='["/run/user/1000/bus"]',
+        )  # fmt: skip
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        run = self.records()[1]
+        self.assertEqual(
+            run["overlay"],
+            {
+                "filesystem": {
+                    "allowWrite": [str(self.tmp / "out"), "~/w"],
+                    "allowRead": ["/abs"],
+                },
+                "network": {"supervisorSockets": ["/run/user/1000/bus"]},
+            },
+        )
+        self.assertEqual(run["sandboxed"], "1")
+        overlay_path = [a for a in run["argv"] if a.endswith("overlay.json")][0]
+        self.assertFalse(os.path.exists(overlay_path))
+        self.assertTrue(run["argv"][run["argv"].index("--socket") + 1].isdigit())
+        self.assertEqual(run["argv"][-2:], ["--", "true"])
+
+    def test_exit_code_signal_128(self) -> None:
+        self.assertEqual(
+            self.run_runner("--", "true", FAKE_SIGNAL="15").returncode, 143
+        )
+        self.assertEqual(self.run_runner("--", "true", FAKE_EXIT="7").returncode, 7)
+        proc = self.run_runner("--", "true", FAKE_RESOLVE_FAIL="1")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("resolve failed", proc.stderr)
+
+
+class TestMonitor(unittest.TestCase):
+    def start(
+        self, log: str | None = None
+    ) -> tuple[socket.socket, io.StringIO, threading.Thread]:
+        ours, theirs = socket.socketpair()
+        self.addCleanup(theirs.close)
+        theirs.settimeout(5)
+        err = io.StringIO()
+        thread = threading.Thread(target=sandbox_run.monitor, args=(ours, log, err))
+        thread.start()
+        return theirs, err, thread
+
+    @staticmethod
+    def frame(method: str, **params: object) -> bytes:
+        return (
+            json.dumps(
+                {
+                    "method": f"io.github.landstrip.Monitor.{method}",
+                    "parameters": params,
+                }
+            ).encode()
+            + b"\0"
+        )
+
+    def read_reply(self, sock: socket.socket) -> dict:
+        buf = b""
+        while not buf.endswith(b"\0"):
+            buf += sock.recv(4096)
+        return json.loads(buf[:-1])
+
+    def test_monitor_ask_gets_deny_reply(self) -> None:
+        sock, _, thread = self.start()
+        sock.sendall(self.frame("Ask", id=42))
+        self.assertEqual(
+            self.read_reply(sock), {"parameters": {"id": 42, "verdict": "deny"}}
+        )
+        sock.close()
+        thread.join()
+
+    def test_monitor_report_logs(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "log")
+            sock, _, thread = self.start(log)
+            sock.sendall(self.frame("Report", path="/x"))
+            sock.close()
+            thread.join()
+            lines = Path(log).read_text().splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertEqual(json.loads(lines[0])["parameters"], {"path": "/x"})
+        sock, _, thread = self.start()
+        sock.sendall(self.frame("Report", path="/x"))
+        sock.close()
+        thread.join()
+
+    def test_monitor_fail_to_stderr(self) -> None:
+        sock, err, thread = self.start()
+        sock.sendall(self.frame("Fail", error="SANDBOX_SETUP_FAILED"))
+        sock.close()
+        thread.join()
+        self.assertEqual(err.getvalue(), "landstrip: SANDBOX_SETUP_FAILED\n")
+
+    def test_monitor_split_and_merged_frames(self) -> None:
+        sock, _, thread = self.start()
+        data = self.frame("Ask", id=1) + self.frame("Ask", id=2)
+        sock.sendall(data[:10])
+        time.sleep(0.1)
+        sock.sendall(data[10:])
+        buf = b""
+        while buf.count(b"\0") < 2:
+            buf += sock.recv(4096)
+        replies = [json.loads(f)["parameters"]["id"] for f in buf.split(b"\0")[:2]]
+        self.assertEqual(replies, [1, 2])
+        sock.close()
+        thread.join()
+
+
+@unittest.skipUnless(shutil.which("landstrip"), "landstrip not installed")
+class TestLive(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp)
+        config = self.tmp / "config" / "landstrip"
+        shutil.copytree(ROOT / "policies", config)
+        self.env = {**os.environ, "XDG_CONFIG_HOME": str(self.tmp / "config")}
+        self.env.pop("LANDSTRIP_SANDBOXED", None)
+        self.work = self.tmp / "work"
+        self.work.mkdir()
+
+    def sh(self, script: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(ROOT / "sandbox_run.py"), "--", "sh", "-c", script],
+            env=self.env,
+            cwd=self.work,
+            capture_output=True,
+            text=True,
+        )
+
+    def test_live_env_write_denied(self) -> None:
+        (self.work / ".env").write_text("SECRET=1")
+        control = self.sh("echo ok > allowed.txt")
+        self.assertEqual(control.returncode, 0, control.stderr)
+        self.assertNotEqual(self.sh("echo x >> .env").returncode, 0)
+        self.assertNotEqual(self.sh("cat .env").returncode, 0)
+        self.assertEqual((self.work / ".env").read_text(), "SECRET=1")
+
+    @unittest.skip("container sockets are added by the --containers ticket (#4)")
+    def test_live_podman_socket_blocked(self) -> None:
+        sock = os.path.join(
+            os.environ.get("XDG_RUNTIME_DIR", ""), "podman", "podman.sock"
+        )
+        script = f"{sys.executable} -c \"import socket; s=socket.socket(socket.AF_UNIX); s.connect('{sock}')\""
+        self.assertNotEqual(self.sh(script).returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

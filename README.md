@@ -1,2 +1,22 @@
 # sandbox-run
 A wrapper for landstrp
+
+## Usage
+
+```text
+sandbox-run [--rw DIR] [--ro DIR] [--sandbox-policy FILE]
+            [--sandbox-profile NAME] [--sandbox-log FILE] [--no-sandbox] -- CMD [ARGS...]
+```
+
+- `--rw DIR`: allow writes to DIR. `--ro DIR`: allow reads of DIR. Relative paths resolve against the cwd. `~` paths stay as they are.
+- `--sandbox-policy FILE`: add a policy file. Later files win for single values.
+- `--sandbox-profile NAME`: add `$XDG_CONFIG_HOME/landstrip/NAME.json` (default `~/.config/landstrip/`). NAME has no path separator.
+- `--sandbox-log FILE`: append each landstrip report as one JSON line to FILE.
+- `--no-sandbox`: run CMD directly. The runner also does this when `LANDSTRIP_SANDBOXED=1` is set.
+- Both `--flag VALUE` and `--flag=VALUE` work. A usage error exits with code 2.
+
+Policies merge in this order: `base`, the `--sandbox-profile` names, `local` (if present), the `--sandbox-policy` files.
+
+Put per-machine policy edits in `$XDG_CONFIG_HOME/landstrip/local.json`. The installer overwrites `base.json` and never touches `local.json`.
+
+Exit code: the exit code of CMD, or 128 plus the signal number if a signal ended it. 127 if `landstrip` is not found on PATH or in `~/.local/bin`. 1 for a runner error. The runner never runs CMD unsandboxed as a fallback.
