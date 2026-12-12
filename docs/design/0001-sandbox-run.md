@@ -64,7 +64,7 @@ pi [runner flags mixed with pi flags]   # shim: exec sandbox-run --wrap "$0" --s
    - `network.supervisorSockets`: the list from step 5 plus the container sockets, unless `--containers` is given (D14).
 7. Session bus (D4): the upstream is `$DBUS_SESSION_BUS_ADDRESS`, else `unix:path=$XDG_RUNTIME_DIR/bus` if that socket exists. If there is an upstream and `xdg-dbus-proxy` is on PATH, start `xdg-dbus-proxy UPSTREAM PRIVATE_SOCK --filter --talk=org.freedesktop.secrets` (`PRIVATE_SOCK` is in the run's temp dir). Wait up to about 5 s for the socket. Set the child's `DBUS_SESSION_BUS_ADDRESS=unix:path=PRIVATE_SOCK`. If the proxy is missing or does not come up, unset `DBUS_SESSION_BUS_ADDRESS` for the child and warn (D12).
 8. `socketpair()`. Spawn `landstrip run --socket FD -p … -p OVERLAY -- CMD` with `pass_fds` and `LANDSTRIP_SANDBOXED=1` in the env. A thread reads NUL-framed JSON from the socket (D5).
-9. The parent ignores SIGINT (the TTY sends it to the child) and forwards SIGTERM. On exit: stop the proxy, remove the temp dir, return the child's exit code.
+9. The parent ignores SIGINT (the TTY sends it to the child) and forwards SIGTERM. On exit: stop the proxy, remove the temp dir, return the child's exit code. Signal handling has a scope limit (D18).
 
 ## Monitor
 
@@ -153,6 +153,7 @@ All decisions are settled (user confirmed, 2026-12-12).
 | D15 | The default socket list comes from `landstrip resolve`. | The runner reads `parameters.policy.supervisorSockets`, adds container sockets, and writes the result to the overlay. It follows landstrip upgrades. Run it before the runner changes `DBUS_SESSION_BUS_ADDRESS`, so the real bus path is in the list. |
 | D16 | landstrip from its latest release. sandbox-run from `main`. | `install.sh` asks before it downloads (`--yes` skips). A rerun upgrades. No version pin. `--sandbox-profile NAME` has no repo fallback: the install must have copied the file. |
 | D17 | Apache-2.0. | Same as the landstrip CLI package. |
+| D18 | The runner does not guard against a signal during launch. | The runner sets the SIGINT no-op first, before it starts a process. It forwards SIGTERM only after landstrip starts, and then it returns the child's exit code. A SIGTERM before that point uses the default action: the runner stops at once. The proxy or the temp dir can then stay behind. A handler cannot close this window. `Popen` starts the child before it returns the handle, and SIGKILL cannot be caught at all. Signal masks and kernel options (`PR_SET_PDEATHSIG`) add code to prevent a rare and harmless leftover. Reviews do not count a signal or race during launch as a finding. |
 
 ## Open items
 

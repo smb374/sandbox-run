@@ -1,0 +1,66 @@
+{
+  "filesystem": {
+    "allowWrite": [
+      ".",
+      "/tmp",
+      "/dev/null",
+      "/dev/ptmx",
+      "/dev/pts",
+      "/dev/tty",
+      "/dev/shm",
+      "~/.cache",
+      "~/.gnupg",
+      "~/.local/state",
+      "~/.bun/install/cache",
+      "~/.npm",
+      "~/.cargo/registry",
+      "~/.cargo/git",
+      "~/go/pkg/mod"
+    ],
+    "allowRead": [
+      "**/.env.example",
+      "~/.ssh/config",
+      "~/.ssh/known_hosts",
+      "~/.ssh/*.pub"
+    ],
+    "denyRead": [
+      "**/.env",
+      "**/.env.*",
+      "~/.ssh",
+      "/etc/ssh/ssh_config"
+    ],
+    "denyWrite": ["**/.env", "**/.env.*"],
+    "denyReadAlways": [
+      "~/.aws",
+      "~/.gnupg/private-keys-v1.d",
+      "~/.gnupg/secring.gpg",
+      "~/.kube",
+      "~/.netrc",
+      "~/.npmrc"
+    ],
+    "denyWriteAlways": [
+      "~/.ssh",
+      "~/.aws",
+      "~/.gnupg/private-keys-v1.d",
+      "~/.gnupg/secring.gpg",
+      "~/.gnupg/gpg.conf",
+      "~/.gnupg/gpg-agent.conf",
+      "~/.kube",
+      "~/.netrc",
+      "~/.npmrc",
+      "~/.config/gh",
+      "~/.config/dcg",
+      "~/.local/share/dcg",
+      "~/.local/bin/sandbox-run",
+      "~/.local/bin/landstrip",
+      "~/.config/landstrip",
+      ".git/hooks",
+      ".git/config"
+    ]
+  },
+  "network": {
+    "allowNetwork": true,
+    "allowLocalBinding": true,
+    "allowAllUnixSockets": true
+  }
+}
