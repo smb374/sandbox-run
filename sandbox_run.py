@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -37,6 +39,7 @@ INSTALL_HINT = (
 )
 
 PROXY_WAIT_SECONDS = 5
+RUNNER_FLAGS = {*VALUE_FLAGS, "--no-sandbox", "--containers"}
 
 
 class UsageError(Exception):
@@ -96,6 +99,8 @@ def parse_args(argv: list[str]) -> Options:
                 raise UsageError(f"missing value for {flag}")
             value = argv[i]
             i += 1
+            if value == "--" or value.partition("=")[0] in RUNNER_FLAGS:
+                raise UsageError(f"missing value for {flag}")
         attr = VALUE_FLAGS[flag]
         if attr in ("log", "wrap"):
             setattr(opts, attr, value)
@@ -129,7 +134,8 @@ def find_landstrip() -> str | None:
     if found:
         return found
     fallback = os.path.expanduser("~/.local/bin/landstrip")
-    return fallback if os.access(fallback, os.X_OK) else None
+    ok = os.path.isfile(fallback) and os.access(fallback, os.X_OK)
+    return fallback if ok else None
 
 
 def policy_files(opts: Options, env: dict[str, str] | os._Environ[str]) -> list[str]:
@@ -155,12 +161,14 @@ def resolve_supervisor_sockets(landstrip: str, files: list[str]) -> list[str]:
     if proc.returncode != 0:
         raise RunnerError(f"landstrip resolve failed: {proc.stderr.strip()}")
     try:
-        sockets = json.loads(proc.stdout.rstrip("\0"))["parameters"]["policy"].get(
-            "supervisorSockets", []
-        )
-    except (ValueError, KeyError, TypeError, AttributeError) as e:
+        sockets = json.loads(proc.stdout.rstrip("\0"))["parameters"]["policy"][
+            "supervisorSockets"
+        ]
+    except (ValueError, KeyError, TypeError) as e:
         raise RunnerError(f"unexpected landstrip resolve output: {e!r}") from e
-    return list(sockets)
+    if not isinstance(sockets, list) or not all(isinstance(x, str) for x in sockets):
+        raise RunnerError("unexpected landstrip resolve output: supervisorSockets")
+    return sockets
 
 
 def container_sockets(env: dict[str, str]) -> list[str]:
@@ -207,8 +215,16 @@ def handle_frame(raw: bytes, log: IO[str] | None, stderr: IO[str]) -> bytes | No
     return None
 
 
-def monitor(sock: socket.socket, log_path: str | None, stderr: IO[str]) -> None:
-    log = open(os.path.expanduser(log_path), "a") if log_path else None
+def open_log(path: str | None) -> IO[str] | None:
+    if not path:
+        return None
+    try:
+        return open(os.path.expanduser(path), "a")
+    except OSError as e:
+        raise RunnerError(f"cannot open sandbox log: {e}") from e
+
+
+def monitor(sock: socket.socket, log: IO[str] | None, stderr: IO[str]) -> None:
     buf = b""
     try:
         while True:
@@ -237,12 +253,19 @@ def exit_code(returncode: int) -> int:
     return 128 - returncode if returncode < 0 else returncode
 
 
+def is_socket(path: str) -> bool:
+    try:
+        return stat.S_ISSOCK(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
 def bus_upstream(env: dict[str, str]) -> str | None:
     addr = env.get("DBUS_SESSION_BUS_ADDRESS")
     if addr:
         return addr
     path = os.path.join(env.get("XDG_RUNTIME_DIR", ""), "bus")
-    if env.get("XDG_RUNTIME_DIR") and os.path.exists(path):
+    if env.get("XDG_RUNTIME_DIR") and is_socket(path):
         return f"unix:path={path}"
     return None
 
@@ -268,24 +291,29 @@ def bus_proxy(env: dict[str, str], tmp: str) -> Iterator[str | None]:
         yield None
         return
     private = os.path.join(tmp, "bus")
-    proc = subprocess.Popen(
-        [exe, upstream, private, "--filter", "--talk=org.freedesktop.secrets"],
-        env=env,
+    not_started = (
+        "sandbox-run: warning: xdg-dbus-proxy did not start; keyring"
+        " tools will not work."
     )
     try:
+        proc = subprocess.Popen(
+            [exe, upstream, private, "--filter", "--talk=org.freedesktop.secrets"],
+            env=env,
+        )
+    except OSError:
+        print(not_started, file=sys.stderr)
+        yield None
+        return
+    try:
         deadline = time.monotonic() + PROXY_WAIT_SECONDS
-        while not os.path.exists(private) and proc.poll() is None:
+        while not is_socket(private) and proc.poll() is None:
             if time.monotonic() > deadline:
                 break
             time.sleep(0.05)
-        if os.path.exists(private):
+        if is_socket(private):
             yield f"unix:path={private}"
         else:
-            print(
-                "sandbox-run: warning: xdg-dbus-proxy did not start; keyring"
-                " tools will not work.",
-                file=sys.stderr,
-            )
+            print(not_started, file=sys.stderr)
             yield None
     finally:
         proc.terminate()
@@ -296,46 +324,111 @@ def bus_proxy(env: dict[str, str], tmp: str) -> Iterator[str | None]:
             proc.wait()
 
 
+def child_pids() -> list[int]:
+    pids: list[int] = []
+    for tid in os.listdir("/proc/self/task"):
+        with open(f"/proc/self/task/{tid}/children") as f:
+            pids += [int(p) for p in f.read().split()]
+    return pids
+
+
+def stop_children() -> None:
+    pids = child_pids()
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    deadline = time.monotonic() + 2
+    for pid in pids:
+        try:
+            while os.waitpid(pid, os.WNOHANG) == (0, 0):
+                if time.monotonic() > deadline:
+                    os.kill(pid, signal.SIGKILL)
+                    os.waitpid(pid, 0)
+                    break
+                time.sleep(0.02)
+        except (ChildProcessError, ProcessLookupError):
+            pass
+
+
+class TermHandler:
+    """SIGTERM: forward to landstrip once it runs, else clean up and exit 143."""
+
+    def __init__(self) -> None:
+        self.tmp: str | None = None
+        self.landstrip: subprocess.Popen[bytes] | None = None
+
+    def __call__(self, signum: int, _frame: object) -> None:
+        if self.landstrip is not None:
+            self.landstrip.terminate()
+            return
+        stop_children()
+        if self.tmp is not None:
+            shutil.rmtree(self.tmp, ignore_errors=True)
+        os._exit(128 + signum)
+
+
 def run_sandboxed(opts: Options, landstrip: str, env: dict[str, str]) -> int:
+    term = TermHandler()
+    signal.signal(signal.SIGTERM, term)
     files = policy_files(opts, env)
     sockets = resolve_supervisor_sockets(landstrip, files)
     if not opts.containers:
         sockets += container_sockets(env)
-    with (
-        tempfile.TemporaryDirectory(prefix="landstrip-run-") as tmp,
-        bus_proxy(env, tmp) as bus,
-    ):
-        child_env = {**env, "LANDSTRIP_SANDBOXED": "1"}
-        child_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
-        if bus is not None:
-            child_env["DBUS_SESSION_BUS_ADDRESS"] = bus
-        overlay = os.path.join(tmp, "overlay.json")
-        with open(overlay, "w") as f:
-            json.dump(build_overlay(opts, sockets, os.getcwd()), f)
-        ours, theirs = socket.socketpair()
-        args = [landstrip, "run", "--socket", str(theirs.fileno())]
-        for p in [*files, overlay]:
-            args += ["-p", p]
-        try:
-            proc = subprocess.Popen(
-                [*args, "--", *opts.cmd],
-                pass_fds=(theirs.fileno(),),
-                env=child_env,
-            )
-        except OSError as e:
-            raise RunnerError(f"failed to start landstrip: {e}") from e
-        finally:
-            theirs.close()
-        thread = threading.Thread(
-            target=monitor, args=(ours, opts.log, sys.stderr), daemon=True
+    tmp = os.path.join(tempfile.gettempdir(), f"landstrip-run-{secrets.token_hex(8)}")
+    term.tmp = tmp
+    os.mkdir(tmp, 0o700)
+    try:
+        with bus_proxy(env, tmp) as bus:
+            return run_child(opts, landstrip, env, files, sockets, tmp, bus, term)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def run_child(
+    opts: Options,
+    landstrip: str,
+    env: dict[str, str],
+    files: list[str],
+    sockets: list[str],
+    tmp: str,
+    bus: str | None,
+    term: TermHandler,
+) -> int:
+    child_env = {**env, "LANDSTRIP_SANDBOXED": "1"}
+    child_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+    if bus is not None:
+        child_env["DBUS_SESSION_BUS_ADDRESS"] = bus
+    overlay = os.path.join(tmp, "overlay.json")
+    with open(overlay, "w") as f:
+        json.dump(build_overlay(opts, sockets, os.getcwd()), f)
+    log = open_log(opts.log)
+    ours, theirs = socket.socketpair()
+    args = [landstrip, "run", "--socket", str(theirs.fileno())]
+    for p in [*files, overlay]:
+        args += ["-p", p]
+    try:
+        proc = subprocess.Popen(
+            [*args, "--", *opts.cmd],
+            pass_fds=(theirs.fileno(),),
+            env=child_env,
         )
-        thread.start()
-        signal.signal(signal.SIGINT, lambda *_: None)
-        signal.signal(signal.SIGTERM, lambda *_: proc.terminate())
-        code = exit_code(proc.wait())
-        thread.join(timeout=1)
+    except OSError as e:
         ours.close()
-        return code
+        if log is not None:
+            log.close()
+        raise RunnerError(f"failed to start landstrip: {e}") from e
+    finally:
+        theirs.close()
+    term.landstrip = proc
+    thread = threading.Thread(target=monitor, args=(ours, log, sys.stderr), daemon=True)
+    thread.start()
+    signal.signal(signal.SIGINT, lambda *_: None)
+    code = exit_code(proc.wait())
+    thread.join(timeout=1)
+    ours.close()
+    return code
 
 
 def main(argv: list[str] | None = None) -> int:

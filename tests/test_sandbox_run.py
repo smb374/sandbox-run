@@ -2,6 +2,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -18,7 +19,7 @@ sys.path.insert(0, str(ROOT))
 import sandbox_run  # noqa: E402
 
 FAKE_LANDSTRIP = f"""#!{sys.executable}
-import json, os, signal, sys
+import json, os, signal, sys, time
 
 rec = {{
     "argv": sys.argv[1:],
@@ -31,14 +32,19 @@ if sys.argv[1] == "resolve":
         sys.exit(3)
     rec["kind"] = "resolve"
     out = {{"parameters": {{"policy": {{"supervisorSockets": json.loads(os.environ.get("FAKE_SOCKETS", "[]"))}}}}}}
-    sys.stdout.write(json.dumps(out) + "\\0")
+    sys.stdout.write(os.environ.get("FAKE_RESOLVE_RAW") or json.dumps(out) + "\\0")
 else:
     rec["kind"] = "run"
+    if os.environ.get("FAKE_HANG"):
+        code = int(os.environ["FAKE_HANG"])
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(code))
     with open([a for a in sys.argv if a.endswith("overlay.json")][0]) as f:
         rec["overlay"] = json.load(f)
 with open(os.environ["FAKE_REC"], "a") as f:
     f.write(json.dumps(rec) + "\\n")
 if rec["kind"] == "run":
+    if os.environ.get("FAKE_HANG"):
+        time.sleep(30)
     if os.environ.get("FAKE_SIGNAL"):
         os.kill(os.getpid(), int(os.environ["FAKE_SIGNAL"]))
     sys.exit(int(os.environ.get("FAKE_EXIT", "0")))
@@ -76,7 +82,32 @@ class RunnerCase(unittest.TestCase):
             capture_output=True,
             text=True,
             cwd=self.tmp,
+            timeout=20,
         )
+
+    def start_runner(self, *args: str, **env: str) -> subprocess.Popen[str]:
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "sandbox_run.py"), *args],
+            env={
+                "PATH": f"{self.bin}",
+                "HOME": str(self.tmp),
+                "XDG_CONFIG_HOME": str(self.tmp / "config"),
+                "FAKE_REC": str(self.rec),
+                **env,
+            },
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=self.tmp,
+        )
+        self.addCleanup(proc.kill)
+        self.addCleanup(proc.communicate)
+        return proc
+
+    def wait_for(self, path: Path) -> None:
+        deadline = time.monotonic() + 10
+        while not path.exists():
+            self.assertLess(time.monotonic(), deadline, f"{path} never appeared")
+            time.sleep(0.02)
 
     def records(self) -> list[dict]:
         return [json.loads(line) for line in self.rec.read_text().splitlines()]
@@ -130,7 +161,12 @@ class TestArgs(unittest.TestCase):
         self.assertEqual(sandbox_run.parse_args(["--wrap=/s/pi"]).wrap, "/s/pi")
 
     def test_arg_wrap_missing_value(self) -> None:
-        for argv in (["--wrap"], ["--wrap", "/s/pi", "--rw"]):
+        for argv in (
+            ["--wrap"],
+            ["--wrap", "/s/pi", "--rw"],
+            ["--wrap", "/s/pi", "--rw", "--"],
+            ["--wrap", "/s/pi", "--rw", "--no-sandbox"],
+        ):
             with self.subTest(argv=argv):
                 with self.assertRaises(sandbox_run.UsageError):
                     sandbox_run.parse_args(argv)
@@ -189,6 +225,41 @@ class TestRunner(RunnerCase):
         proc = self.run_runner("--", "true")
         self.assertEqual(proc.returncode, 127)
         self.assertIn("landstrip not found", proc.stderr)
+
+    def test_landstrip_directory_at_fallback_exits_127(self) -> None:
+        (self.bin / "landstrip").unlink()
+        (self.tmp / ".local" / "bin" / "landstrip").mkdir(parents=True)
+        proc = self.run_runner("--", "true")
+        self.assertEqual(proc.returncode, 127)
+        self.assertIn("landstrip not found", proc.stderr)
+
+    def test_incomplete_resolve_fails_closed(self) -> None:
+        for raw in (
+            '{"parameters":{"policy":{}}}',
+            '{"parameters":{"policy":{"supervisorSockets":"x"}}}',
+            '{"parameters":{"policy":{"supervisorSockets":[1]}}}',
+        ):
+            with self.subTest(raw=raw):
+                self.rec.unlink(missing_ok=True)
+                proc = self.run_runner("--", "true", FAKE_RESOLVE_RAW=raw)
+                self.assertEqual(proc.returncode, 1, proc.stderr)
+                self.assertEqual([r["kind"] for r in self.records()], ["resolve"])
+
+    def test_log_open_failure_exits_1_without_running(self) -> None:
+        proc = self.run_runner("--sandbox-log", str(self.tmp), "--", "true")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("sandbox log", proc.stderr)
+        self.assertEqual([r["kind"] for r in self.records()], ["resolve"])
+
+    def test_sigterm_forwarded_returns_child_exit_code(self) -> None:
+        proc = self.start_runner("--", "true", FAKE_HANG="7")
+        self.wait_for(self.rec)
+        deadline = time.monotonic() + 10
+        while len(self.rec.read_text().splitlines()) < 2:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(timeout=10), 7)
 
     def test_policy_merge_order(self) -> None:
         (self.config / "local.json").write_text("{}")
@@ -271,11 +342,16 @@ class TestBusProxy(RunnerCase):
         fake = self.bin / "xdg-dbus-proxy"
         fake.write_text(
             f"#!{sys.executable}\n"
-            "import json, signal, sys, time\n"
+            "import json, os, signal, socket, sys, time\n"
             f"def term(*_):\n    open({str(self.proxy_term)!r}, 'w').close()\n    sys.exit(0)\n"
             "signal.signal(signal.SIGTERM, term)\n"
             f"json.dump(sys.argv[1:], open({str(marker)!r}, 'w'))\n"
-            "open(sys.argv[2], 'w').close()\n"
+            "time.sleep(float(os.environ.get('FAKE_PROXY_DELAY', '0')))\n"
+            "if os.environ.get('FAKE_PROXY_REGULAR'):\n"
+            "    open(sys.argv[2], 'w').close()\n"
+            "    sys.exit(0)\n"
+            "s = socket.socket(socket.AF_UNIX)\n"
+            "s.bind(sys.argv[2])\n"
             "time.sleep(30)\n"
         )
         fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
@@ -299,6 +375,52 @@ class TestBusProxy(RunnerCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(self.proxy_term.exists())
+
+    def test_sigterm_during_proxy_wait_cleans_up(self) -> None:
+        marker = self.fake_proxy()
+        proc = self.start_runner(
+            "--", "true",
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent/raw-bus",
+            FAKE_PROXY_DELAY="20",
+        )  # fmt: skip
+        self.wait_for(marker)
+        private = Path(json.loads(marker.read_text())[1])
+        self.assertTrue(private.parent.is_dir())
+        proc.send_signal(signal.SIGTERM)
+        self.assertEqual(proc.wait(timeout=10), 143)
+        self.assertTrue(self.proxy_term.exists())
+        self.assertFalse(private.parent.exists())
+        self.assertFalse(self.rec.exists() and len(self.records()) > 1)
+
+    def test_regular_file_is_not_a_bus_socket(self) -> None:
+        run_dir = self.tmp / "run"
+        run_dir.mkdir()
+        (run_dir / "bus").write_text("")
+        proc = self.run_runner("--", "true", XDG_RUNTIME_DIR=str(run_dir))
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("session bus", proc.stderr)
+        self.assertIsNone(self.records()[1]["dbus"])
+        self.fake_proxy()
+        proc = self.run_runner(
+            "--", "true",
+            DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent/raw-bus",
+            FAKE_PROXY_REGULAR="1",
+        )  # fmt: skip
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("did not start", proc.stderr)
+        self.assertIsNone(self.records()[-1]["dbus"])
+
+    def test_proxy_spawn_error_warns_and_unsets_bus(self) -> None:
+        fake = self.bin / "xdg-dbus-proxy"
+        fake.write_text("#!/nonexistent/interpreter\n")
+        fake.chmod(0o755)
+        proc = self.run_runner(
+            "--", "true", DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent/raw-bus"
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(len(proc.stderr.strip().splitlines()), 1)
+        self.assertIn("did not start", proc.stderr)
+        self.assertIsNone(self.records()[1]["dbus"])
 
     def test_proxy_missing_warns_and_unsets_bus(self) -> None:
         raw = "unix:path=/nonexistent/raw-bus"
@@ -328,7 +450,10 @@ class TestMonitor(unittest.TestCase):
         self.addCleanup(theirs.close)
         theirs.settimeout(5)
         err = io.StringIO()
-        thread = threading.Thread(target=sandbox_run.monitor, args=(ours, log, err))
+        log_file = open(log, "a") if log else None
+        thread = threading.Thread(
+            target=sandbox_run.monitor, args=(ours, log_file, err)
+        )
         thread.start()
         return theirs, err, thread
 
@@ -345,10 +470,23 @@ class TestMonitor(unittest.TestCase):
         )
 
     def read_reply(self, sock: socket.socket) -> dict:
+        return json.loads(self.read_frames(sock, 1)[0])
+
+    def read_frames(self, sock: socket.socket, count: int) -> list[bytes]:
         buf = b""
-        while not buf.endswith(b"\0"):
-            buf += sock.recv(4096)
-        return json.loads(buf[:-1])
+        while buf.count(b"\0") < count:
+            chunk = sock.recv(4096)
+            if not chunk:
+                self.fail("monitor closed the socket before replying")
+            buf += chunk
+        return buf.split(b"\0")[:count]
+
+    def test_read_frames_fails_on_eof(self) -> None:
+        ours, theirs = socket.socketpair()
+        self.addCleanup(theirs.close)
+        ours.close()
+        with self.assertRaises(AssertionError):
+            self.read_frames(theirs, 1)
 
     def test_monitor_ask_gets_deny_reply(self) -> None:
         sock, _, thread = self.start()
@@ -387,16 +525,13 @@ class TestMonitor(unittest.TestCase):
         sock.sendall(data[:10])
         time.sleep(0.1)
         sock.sendall(data[10:])
-        buf = b""
-        while buf.count(b"\0") < 2:
-            buf += sock.recv(4096)
-        replies = [json.loads(f)["parameters"]["id"] for f in buf.split(b"\0")[:2]]
+        replies = [json.loads(f)["parameters"]["id"] for f in self.read_frames(sock, 2)]
         self.assertEqual(replies, [1, 2])
         sock.close()
         thread.join()
 
 
-@unittest.skipUnless(shutil.which("landstrip"), "landstrip not installed")
+@unittest.skipUnless(sandbox_run.find_landstrip(), "landstrip not installed")
 class TestLive(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
@@ -439,10 +574,21 @@ class TestLive(unittest.TestCase):
             raw.split("=", 1)[1].split(",")[0] if raw.startswith("unix:path=") else ""
         )
         path = path or os.path.join(os.environ.get("XDG_RUNTIME_DIR", ""), "bus")
-        if not os.path.exists(path):
+        if not sandbox_run.is_socket(path):
             self.skipTest("no real session bus")
-        script = f"{sys.executable} -c \"import socket; s=socket.socket(socket.AF_UNIX); s.connect('{path}')\""
-        self.assertNotEqual(self.sh(script).returncode, 0)
+        control = socket.socket(socket.AF_UNIX)
+        self.addCleanup(control.close)
+        control.connect(path)
+        script = (
+            f'{sys.executable} -c "import socket,sys\n'
+            "s=socket.socket(socket.AF_UNIX)\n"
+            f"try: s.connect('{path}')\n"
+            "except PermissionError: print('denied'); sys.exit(0)\n"
+            'sys.exit(3)"'
+        )
+        proc = self.sh(script)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "denied")
 
     def test_live_podman_socket_blocked(self) -> None:
         sock = os.path.join(
