@@ -1,0 +1,5 @@
+[tools]
+pre-commit = "latest"
+just = "latest"
+python = "latest"
+shellcheck = "latest"
