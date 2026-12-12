@@ -1,6 +1,19 @@
 # sandbox-run
 A wrapper for landstrp
 
+## Install
+
+```text
+bash install.sh [--yes]
+```
+
+- Installs `landstrip` from its latest release (SHA-256 checked) to `~/.local/bin/landstrip`. It asks first; `--yes` skips the question. A rerun upgrades it. Linux x86_64 and aarch64 only.
+- Installs `sandbox-run` to `~/.local/bin/sandbox-run` and the `pi` shim to `~/.local/bin/pi`.
+- Copies `policies/base.json` and `policies/pi.json` to `$XDG_CONFIG_HOME/landstrip/` (default `~/.config/landstrip/`). It never touches `local.json`.
+- Downloads everything first. A failed download changes no installed file.
+- `SANDBOX_RUN_REF` selects the git ref to download from (default `main`).
+- Needs `curl`, `tar`, and `sha256sum`. Warns if `xdg-dbus-proxy` is missing.
+
 ## Usage
 
 ```text
