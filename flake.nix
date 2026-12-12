@@ -16,6 +16,8 @@
             pre-commit
             just
             python3
+            ruff
+            mypy
             shellcheck
           ];
         };
