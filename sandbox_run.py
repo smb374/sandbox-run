@@ -338,7 +338,9 @@ def run_sandboxed(opts: Options, landstrip: str, env: dict[str, str]) -> int:
     sockets = resolve_supervisor_sockets(landstrip, files)
     if not opts.containers:
         sockets += container_sockets(env)
-    with tempfile.TemporaryDirectory(prefix="landstrip-run-") as tmp:
+    with tempfile.TemporaryDirectory(
+        prefix="landstrip-run-", ignore_cleanup_errors=True
+    ) as tmp:
         with bus_proxy(env, tmp) as bus:
             return run_child(opts, landstrip, env, files, sockets, tmp, bus)
 

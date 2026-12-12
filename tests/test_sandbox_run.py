@@ -259,6 +259,12 @@ class TestRunner(RunnerCase):
         self.assertIn("sandbox log", proc.stderr)
         self.assertEqual([r["kind"] for r in self.records()], ["resolve"])
 
+    def test_log_char_device_exits_1_without_running(self) -> None:
+        proc = self.run_runner("--sandbox-log", os.devnull, "--", "true")
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("not a regular file", proc.stderr)
+        self.assertEqual([r["kind"] for r in self.records()], ["resolve"])
+
     def test_missing_log_is_created(self) -> None:
         log = self.tmp / "new.log"
         proc = self.run_runner("--sandbox-log", str(log), "--", "true")
@@ -266,23 +272,23 @@ class TestRunner(RunnerCase):
         self.assertTrue(log.is_file())
 
     def test_sigint_ignored_before_any_spawn(self) -> None:
-        seen: list[object] = []
+        reached: list[bool] = []
 
         def fake_resolve(*_: object) -> list[str]:
-            seen.append(signal.getsignal(signal.SIGINT))
+            os.kill(os.getpid(), signal.SIGINT)
+            reached.append(True)
             raise sandbox_run.RunnerError("stop")
 
         old_int = signal.getsignal(signal.SIGINT)
         old_term = signal.getsignal(signal.SIGTERM)
         self.addCleanup(signal.signal, signal.SIGINT, old_int)
         self.addCleanup(signal.signal, signal.SIGTERM, old_term)
+        signal.signal(signal.SIGINT, signal.default_int_handler)
         opts = sandbox_run.parse_args(["--", "true"])
         with mock.patch.object(sandbox_run, "resolve_supervisor_sockets", fake_resolve):
             with self.assertRaises(sandbox_run.RunnerError):
                 sandbox_run.run_sandboxed(opts, "landstrip", {})
-        self.assertNotEqual(seen, [signal.SIG_DFL])
-        self.assertEqual(len(seen), 1)
-        self.assertTrue(callable(seen[0]))
+        self.assertEqual(reached, [True])
 
     def test_sigterm_forwarded_returns_child_exit_code(self) -> None:
         proc = self.start_runner("--", "true", FAKE_HANG="7")
