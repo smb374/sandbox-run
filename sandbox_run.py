@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -150,6 +151,20 @@ def policy_files(opts: Options, env: dict[str, str] | os._Environ[str]) -> list[
         if not os.path.isfile(f):
             raise RunnerError(f"policy file not found: {f}")
     return files
+
+
+# landstrip 0.24.0 replaced `run --socket FD` with `run --monitor fd:FD`.
+def monitor_args(landstrip: str, fd: int) -> list[str]:
+    try:
+        proc = subprocess.run([landstrip, "--version"], capture_output=True, text=True)
+    except OSError as e:
+        raise RunnerError(f"failed to start landstrip: {e}") from e
+    m = re.search(r"(\d+)\.(\d+)\.(\d+)", proc.stdout)
+    if proc.returncode != 0 or m is None:
+        raise RunnerError(f"unexpected landstrip --version output: {proc.stdout!r}")
+    if tuple(map(int, m.groups())) >= (0, 24, 0):
+        return ["--monitor", f"fd:{fd}"]
+    return ["--socket", str(fd)]
 
 
 def resolve_supervisor_sockets(landstrip: str, files: list[str]) -> list[str]:
@@ -363,7 +378,7 @@ def run_child(
         json.dump(build_overlay(opts, sockets, os.getcwd()), f)
     log = open_log(opts.log)
     ours, theirs = socket.socketpair()
-    args = [landstrip, "run", "--socket", str(theirs.fileno())]
+    args = [landstrip, "run", *monitor_args(landstrip, theirs.fileno())]
     for p in [*files, overlay]:
         args += ["-p", p]
     try:

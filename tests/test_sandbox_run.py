@@ -22,6 +22,9 @@ import sandbox_run
 FAKE_LANDSTRIP = f"""#!{sys.executable}
 import json, os, signal, sys, time
 
+if sys.argv[1] == "--version":
+    print("landstrip " + os.environ.get("FAKE_VERSION", "0.24.0"))
+    sys.exit(0)
 rec = {{
     "argv": sys.argv[1:],
     "sandboxed": os.environ.get("LANDSTRIP_SANDBOXED"),
@@ -324,6 +327,13 @@ class TestRunner(RunnerCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("nope.json", proc.stderr)
 
+    def test_legacy_landstrip_uses_socket_flag(self) -> None:
+        proc = self.run_runner("--", "true", FAKE_VERSION="0.23.1")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        argv = self.records()[1]["argv"]
+        self.assertTrue(argv[argv.index("--socket") + 1].isdigit())
+        self.assertNotIn("--monitor", argv)
+
     def test_overlay_rw_ro_and_sockets(self) -> None:
         proc = self.run_runner(
             "--containers", "--rw", "out", "--rw", "~/w", "--ro", "/abs", "--", "true",
@@ -344,7 +354,10 @@ class TestRunner(RunnerCase):
         self.assertEqual(run["sandboxed"], "1")
         overlay_path = [a for a in run["argv"] if a.endswith("overlay.json")][0]
         self.assertFalse(os.path.exists(overlay_path))
-        self.assertTrue(run["argv"][run["argv"].index("--socket") + 1].isdigit())
+        self.assertTrue(
+            run["argv"][run["argv"].index("--monitor") + 1].startswith("fd:")
+        )
+        self.assertNotIn("--socket", run["argv"])
         self.assertEqual(run["argv"][-2:], ["--", "true"])
         self.rec.unlink()
         proc = self.run_runner(
