@@ -63,19 +63,19 @@ pi [runner flags mixed with pi flags]   # shim: exec sandbox-run --wrap "$0" --s
    - `filesystem.allowWrite`: the `--rw` paths. `filesystem.allowRead`: the `--ro` paths. Relative paths resolve against the cwd. `~` paths stay as they are.
    - `network.supervisorSockets`: the list from step 5 plus the container sockets, unless `--containers` is given (D14).
 7. Session bus (D4): the upstream is `$DBUS_SESSION_BUS_ADDRESS`, else `unix:path=$XDG_RUNTIME_DIR/bus` if that socket exists. If there is an upstream and `xdg-dbus-proxy` is on PATH, start `xdg-dbus-proxy UPSTREAM PRIVATE_SOCK --filter --talk=org.freedesktop.secrets` (`PRIVATE_SOCK` is in the run's temp dir). If `XDG_CURRENT_DESKTOP` contains `GNOME`, add a `--call` rule for the GNOME system prompter ([ADR 0002](../adr/0002-allow-all-unix-sockets-with-own-bus-proxy.md)). Wait up to about 5 s for the socket. Set the child's `DBUS_SESSION_BUS_ADDRESS=unix:path=PRIVATE_SOCK`. If the proxy is missing or does not come up, unset `DBUS_SESSION_BUS_ADDRESS` for the child and warn (D12).
-8. `socketpair()`. Spawn `landstrip run --socket FD -p … -p OVERLAY -- CMD` with `pass_fds` and `LANDSTRIP_SANDBOXED=1` in the env. A thread reads NUL-framed JSON from the socket (D5).
+8. `socketpair()`. Spawn `landstrip run --shield container --monitor fd:FD -p … -p OVERLAY -- CMD` with `pass_fds` and `LANDSTRIP_SANDBOXED=1` in the env. A thread reads NUL-framed JSON from the socket (D5). Without `--shield`, current landstrip enforces no policy.
 9. The parent ignores SIGINT (the TTY sends it to the child) and forwards SIGTERM. On exit: stop the proxy, remove the temp dir, return the child's exit code. Signal handling has a scope limit (D18).
 
 ## Monitor
 
-- Report: append the raw JSON line to the `--sandbox-log` file if given, else drop it.
+- `ReportFilesystem`, `ReportNetwork`: append the raw JSON line to the `--sandbox-log` file if given, else drop it.
 - Fail: write `landstrip: <error>` to stderr.
-- Ask: always reply `{"parameters":{"id":ID,"verdict":"deny"}}`. There are no prompts (D5).
+- `AskFilesystem`, `AskNetwork`: always reply `{"parameters":{"id":ID,"verdict":"deny"}}`. There are no prompts (D5).
 - A denied socket connect gives no Ask and no Report (S3).
 
 ## Policy layout
 
-- `base.json`: today's base minus the `allowUnixSockets` entries. Plus `network.allowAllUnixSockets: true`. Plus `/dev/tty` in `allowWrite` (D13). Plus `~/.local/bin/sandbox-run`, `~/.local/bin/landstrip`, and `~/.config/landstrip` in `denyWriteAlways` (D11). Do not set `supervisorSockets` (the runner sets it, D4).
+- `base.json`: today's base minus the `allowUnixSockets` entries. Plus `network.allowAllUnixSockets: true`. Plus `/dev/tty` in `allowWrite` (D13). Plus `~/.local/bin/sandbox-run`, `~/.local/bin/landstrip`, `~/.local/bin/landstrip-broker`, and `~/.config/landstrip` in `denyWriteAlways` (D11). Do not set `supervisorSockets` (the runner sets it, D4).
 - `pi.json`: today's `pi.json` minus `allowUnixSockets`. It keeps the `~/.pi/agent` write rules, and the pi shim, dcg, and other pi paths in `denyWriteAlways`. The `/run/user/*/cbmem.sock` entry goes away (`allowAllUnixSockets`).
 - `local.json`: per machine, not in the repo, never overwritten (D7).
 - Lists append on merge, and `*Always` lists only accumulate (landstrip(1), POLICY). A later file cannot remove a base entry. This is why the runner builds `supervisorSockets` for each run: `--containers` must be able to remove entries.
@@ -84,12 +84,12 @@ pi [runner flags mixed with pi flags]   # shim: exec sandbox-run --wrap "$0" --s
 
 Base URL: `https://raw.githubusercontent.com/smb374/sandbox-run/$SANDBOX_RUN_REF`. `SANDBOX_RUN_REF` defaults to `main` (D11).
 
-1. If `landstrip` is not on PATH or in `~/.local/bin`: get the latest landstrip release tag from the GitHub API, download the tarball and the `.sha256`, verify, and install to `~/.local/bin/landstrip`. A rerun upgrades it. Ask before the download unless `--yes` is given (D16).
+1. If `landstrip` is not on PATH or in `~/.local/bin`: get the latest landstrip release tag from the GitHub API, download the AppImage and the `.sha256`, verify, extract (`appimage-run -x` if installed, else `--appimage-extract`), and install all files in its `usr/bin` to `~/.local/bin/`. A rerun upgrades it. Ask before the download unless `--yes` is given (D16).
 2. Download `sandbox_run.py` to a temp file. Copy it to `~/.local/bin/sandbox-run`, mode 755. No checksum (D11).
 3. Download each file in the list `policies/base.json policies/pi.json` (listed in `install.sh`). Copy it into `$XDG_CONFIG_HOME/landstrip/`, overwriting. Print each path written. Never touch `local.json`.
 4. Write the `~/.local/bin/pi` shim (D6), mode 755.
 5. Warn if `xdg-dbus-proxy` is not on PATH (D12).
-6. Needs: bash, curl, tar, sha256sum. landstrip targets: Linux x86_64 and aarch64 (same names as `setup.ts` in pi-config).
+6. Needs: bash, curl, sha256sum. landstrip targets: Linux x86_64 and aarch64 (same names as `setup.ts` in pi-config).
 7. A failed download stops the install before it changes an installed file. Download all to a temp dir first, then copy.
 
 ## No releases
@@ -139,7 +139,7 @@ All decisions are settled (user confirmed, 2026-12-12).
 | --- | --- | --- |
 | D1 | Keep landstrip. Do not switch to nono. | [ADR 0001](../adr/0001-landstrip-over-nono.md). |
 | D2 | New repo `sandbox-run`, separate from pi-config. | pi-config only runs the installer (D11). The runner, policies, and tests live here. |
-| D3 | Runner: Python 3.10+ stdlib, one file `sandbox_run.py`. Installer: Bash. | Bash would need `socat` and `jq` for the monitor and the overlay. `install.sh` is download, `sha256sum` (landstrip only), `tar`, and `cp`, and needs no Python before the runner exists. |
+| D3 | Runner: Python 3.10+ stdlib, one file `sandbox_run.py`. Installer: Bash. | Bash would need `socat` and `jq` for the monitor and the overlay. `install.sh` is download, `sha256sum` and AppImage extraction (landstrip only), and `cp`, and needs no Python before the runner exists. |
 | D4 | Do not gate Unix sockets. Block container sockets and the raw session bus. | [ADR 0002](../adr/0002-allow-all-unix-sockets-with-own-bus-proxy.md). The runner sets `supervisorSockets` on every run: the landstrip default set (D15) plus container sockets (D14). It starts its own `xdg-dbus-proxy` (Run flow, step 7). With a session bus but no proxy, the child gets no session bus and one warning (D12). |
 | D5 | Monitor over an inherited `socketpair` FD. | No temp listening socket. S3 confirms Ask, Report, and verdict replies. Handling is in [Monitor](#monitor). |
 | D6 | Agent wrappers are shell shims that pass arguments. | The shim is `exec sandbox-run --wrap "$0" --sandbox-profile pi "$@"`. `--wrap PATH` turns on wrapper mode. The target name is the basename of PATH. Runner flags are taken from any position. The real binary is the first `name` on PATH whose realpath is not the shim's realpath. Without this the shim finds itself and loops, also on the nesting-guard path (D8). One flag replaces `--passthrough --wrap-target --self-shim`. `install.sh` writes the pi shim now. The D10 generator writes shims later. |
@@ -147,7 +147,7 @@ All decisions are settled (user confirmed, 2026-12-12).
 | D8 | The nesting guard stays. | The runner sets `LANDSTRIP_SANDBOXED=1` for the child. If it is set, or `--no-sandbox` is given, the runner `exec`s the command directly. Nested user namespaces fail otherwise. |
 | D9 | Tests use stdlib `unittest`. | `python3 -m unittest`. One live test group is skipped when `landstrip` is missing ([Test plan](#test-plan)). |
 | D10 | A wrapper generator for more harnesses (claude, codex, and others) is deferred. | Out of scope now. Recorded in `TODO.md`. |
-| D11 | No releases. The installer pulls from `main`. | [ADR 0003](../adr/0003-installer-pulls-from-main.md). `install.sh` copies `sandbox_run.py` (a copy, not a symlink) and the policies. `SANDBOX_RUN_REF` selects another branch or commit for tests. The base policy protects `~/.local/bin/sandbox-run`, `~/.local/bin/landstrip`, and `~/.config/landstrip` from writes. `pi.json` protects the pi shim. |
+| D11 | No releases. The installer pulls from `main`. | [ADR 0003](../adr/0003-installer-pulls-from-main.md). `install.sh` copies `sandbox_run.py` (a copy, not a symlink) and the policies. `SANDBOX_RUN_REF` selects another branch or commit for tests. The base policy protects `~/.local/bin/sandbox-run`, `~/.local/bin/landstrip`, `~/.local/bin/landstrip-broker`, and `~/.config/landstrip` from writes. `pi.json` protects the pi shim. |
 | D12 | Missing dependencies. | `xdg-dbus-proxy` missing: warn. The message names the package and says that keyring tools will not work. The README documents it. `landstrip` missing at run time: exit 127 with an install hint. Never run unsandboxed as a fallback. |
 | D13 | `base.json` allows `/dev/tty` writes. | Added to `allowWrite` next to `/dev/pts`. It removes a denial report on each run. |
 | D14 | `--containers` replaces `--podman`. | One flag removes all container sockets from the blocked list: `$XDG_RUNTIME_DIR/podman`, `/run/podman`, `/run/docker.sock`, `/var/run/docker.sock`. `--no-wayland` is removed (D4). |

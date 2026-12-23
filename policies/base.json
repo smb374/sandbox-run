@@ -53,6 +53,7 @@
       "~/.local/share/dcg",
       "~/.local/bin/sandbox-run",
       "~/.local/bin/landstrip",
+      "~/.local/bin/landstrip-broker",
       "~/.config/landstrip",
       ".git/hooks",
       ".git/config"

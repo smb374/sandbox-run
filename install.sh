@@ -20,7 +20,7 @@ for arg in "$@"; do
 	esac
 done
 
-for tool in curl tar sha256sum; do
+for tool in curl sha256sum; do
 	command -v "$tool" >/dev/null || {
 		echo "install.sh: missing required tool: $tool" >&2
 		exit 1
@@ -56,7 +56,7 @@ fetch_landstrip() {
 			;;
 		esac
 	fi
-	asset="landstrip-landstrip-$target-$tag.tgz"
+	asset="landstrip-$tag-$target.AppImage"
 	url="https://github.com/landstrip/landstrip/releases/download/$tag/$asset"
 	curl -fsSL "$url" -o "$TMP/$asset"
 	curl -fsSL "$url.sha256" -o "$TMP/$asset.sha256"
@@ -66,15 +66,21 @@ fetch_landstrip() {
 		echo "install.sh: landstrip SHA-256 mismatch: expected $expected, got $actual" >&2
 		exit 1
 	}
-	mkdir "$TMP/landstrip-unpacked"
-	tar -xzf "$TMP/$asset" -C "$TMP/landstrip-unpacked"
-	[ -f "$TMP/landstrip-unpacked/package/bin/landstrip" ] || {
-		echo "install.sh: landstrip tarball has no landstrip binary" >&2
+	chmod 755 "$TMP/$asset"
+	if command -v appimage-run >/dev/null; then
+		appimage-run -x "$TMP/squashfs-root" "$TMP/$asset" >/dev/null || exit 1
+	else
+		(cd "$TMP" && "./$asset" --appimage-extract >/dev/null) || exit 1
+	fi
+	[ -f "$TMP/squashfs-root/usr/bin/landstrip" ] || {
+		echo "install.sh: cannot extract the landstrip binary from $asset" >&2
 		exit 1
 	}
 	return 0
 }
 
+# Installs the extracted binaries, not the AppImage: on NixOS, appimage-run prints
+# to stdout and runs landstrip from ~/.cache, which the sandbox can write.
 LANDSTRIP_OK=0
 fetch_landstrip && LANDSTRIP_OK=1 || true
 
@@ -86,9 +92,12 @@ done
 mkdir -p "$BIN" "$CONFIG"
 
 if [ "$LANDSTRIP_OK" -eq 1 ]; then
-	cp "$TMP/landstrip-unpacked/package/bin/landstrip" "$BIN/landstrip"
-	chmod 755 "$BIN/landstrip"
-	echo "wrote $BIN/landstrip"
+	for binary in "$TMP"/squashfs-root/usr/bin/*; do
+		name=$(basename "$binary")
+		cp "$binary" "$BIN/$name"
+		chmod 755 "$BIN/$name"
+		echo "wrote $BIN/$name"
+	done
 fi
 
 cp "$TMP/sandbox_run.py" "$BIN/sandbox-run"

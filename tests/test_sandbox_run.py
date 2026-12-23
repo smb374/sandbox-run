@@ -22,9 +22,6 @@ import sandbox_run
 FAKE_LANDSTRIP = f"""#!{sys.executable}
 import json, os, signal, sys, time
 
-if sys.argv[1] == "--version":
-    print("landstrip " + os.environ.get("FAKE_VERSION", "0.24.0"))
-    sys.exit(0)
 rec = {{
     "argv": sys.argv[1:],
     "sandboxed": os.environ.get("LANDSTRIP_SANDBOXED"),
@@ -327,13 +324,6 @@ class TestRunner(RunnerCase):
         self.assertEqual(proc.returncode, 1)
         self.assertIn("nope.json", proc.stderr)
 
-    def test_legacy_landstrip_uses_socket_flag(self) -> None:
-        proc = self.run_runner("--", "true", FAKE_VERSION="0.23.1")
-        self.assertEqual(proc.returncode, 0, proc.stderr)
-        argv = self.records()[1]["argv"]
-        self.assertTrue(argv[argv.index("--socket") + 1].isdigit())
-        self.assertNotIn("--monitor", argv)
-
     def test_overlay_rw_ro_and_sockets(self) -> None:
         proc = self.run_runner(
             "--containers", "--rw", "out", "--rw", "~/w", "--ro", "/abs", "--", "true",
@@ -357,7 +347,7 @@ class TestRunner(RunnerCase):
         self.assertTrue(
             run["argv"][run["argv"].index("--monitor") + 1].startswith("fd:")
         )
-        self.assertNotIn("--socket", run["argv"])
+        self.assertEqual(run["argv"][:3], ["run", "--shield", "container"])
         self.assertEqual(run["argv"][-2:], ["--", "true"])
         self.rec.unlink()
         proc = self.run_runner(
@@ -547,26 +537,29 @@ class TestMonitor(unittest.TestCase):
             self.read_frames(theirs, 1)
 
     def test_monitor_ask_gets_deny_reply(self) -> None:
-        sock, _, thread = self.start()
-        sock.sendall(self.frame("Ask", id=42))
-        self.assertEqual(
-            self.read_reply(sock), {"parameters": {"id": 42, "verdict": "deny"}}
-        )
-        sock.close()
-        thread.join()
+        for method in ("AskFilesystem", "AskNetwork"):
+            with self.subTest(method=method):
+                sock, _, thread = self.start()
+                sock.sendall(self.frame(method, id="42"))
+                self.assertEqual(
+                    self.read_reply(sock),
+                    {"parameters": {"id": "42", "verdict": "deny"}},
+                )
+                sock.close()
+                thread.join()
 
     def test_monitor_report_logs(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             log = os.path.join(d, "log")
             sock, _, thread = self.start(log)
-            sock.sendall(self.frame("Report", path="/x"))
+            sock.sendall(self.frame("ReportFilesystem", path="/x"))
             sock.close()
             thread.join()
             lines = Path(log).read_text().splitlines()
             self.assertEqual(len(lines), 1)
             self.assertEqual(json.loads(lines[0])["parameters"], {"path": "/x"})
         sock, _, thread = self.start()
-        sock.sendall(self.frame("Report", path="/x"))
+        sock.sendall(self.frame("ReportFilesystem", path="/x"))
         sock.close()
         thread.join()
 
@@ -579,12 +572,12 @@ class TestMonitor(unittest.TestCase):
 
     def test_monitor_split_and_merged_frames(self) -> None:
         sock, _, thread = self.start()
-        data = self.frame("Ask", id=1) + self.frame("Ask", id=2)
+        data = self.frame("AskFilesystem", id="1") + self.frame("AskNetwork", id="2")
         sock.sendall(data[:10])
         time.sleep(0.1)
         sock.sendall(data[10:])
         replies = [json.loads(f)["parameters"]["id"] for f in self.read_frames(sock, 2)]
-        self.assertEqual(replies, [1, 2])
+        self.assertEqual(replies, ["1", "2"])
         sock.close()
         thread.join()
 
@@ -616,6 +609,7 @@ class TestLive(unittest.TestCase):
             cwd=self.work,
             capture_output=True,
             text=True,
+            timeout=20,
         )
 
     def test_live_env_write_denied(self) -> None:
