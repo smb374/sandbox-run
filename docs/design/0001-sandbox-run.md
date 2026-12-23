@@ -128,7 +128,8 @@ Run 2026-12-12 with landstrip 0.23.1. The spike files are throwaway, in `/tmp/sp
 - **S2, done, design changed.** An explicit `supervisorSockets` disables the own bus proxy of landstrip (D4). With the defaults, `busctl --user list` shows only `org.freedesktop.secrets`. The runner's own `xdg-dbus-proxy` works with the explicit list: `gh auth status` reads the keyring, `systemd1` returns ServiceUnknown, and a direct connect to the real bus fails.
 - **S3, done.** `--socket FD` with a Python `socketpair` works. A denied write gives one Ask and then Reports. The runner's verdict reply is accepted. Denied supervisor-socket connects give neither.
 - **S4, done.** With `base.json`, `allowAllUnixSockets`, and an explicit list: `gpg --list-secret-keys` and `gpg --clearsign` (card key) work. `ssh -T git@github.com` authenticates. `wl-copy` and `wl-paste` round-trip.
-- **Not tested:** a pinentry prompt, `git commit -S` end to end, `--containers` (flag not written), a non-NixOS host, rootless docker at a custom path.
+- **S5, done 2026-12-23.** On Ubuntu 26.04 with GNOME and landstrip 0.23.1, `git commit -S` from Pi shows the `pinentry-gnome3` dialog and signs. This needs the prompter rule (Run flow, step 7).
+- **Not tested:** a pinentry prompt with the screen locked, `--containers` (flag not written), rootless docker at a custom path.
 
 ## Decisions
 
@@ -158,5 +159,5 @@ All decisions are settled (user confirmed, 2026-12-12).
 ## Open items
 
 - The container socket list (D14) is rootless and rootful podman plus docker at the paths above. Rootless docker at a custom path is not covered.
-- Spikes still open: a pinentry prompt, `git commit -S` end to end, a non-NixOS host.
+- Spikes still open: a pinentry prompt with the screen locked.
 - Out of scope: a nono-style network proxy, credential injection, interactive Ask approval, macOS and Windows tuning, a pinned landstrip version.
