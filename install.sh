@@ -56,7 +56,7 @@ fetch_landstrip() {
 			;;
 		esac
 	fi
-	asset="landstrip-$tag-$target.tar.gz"
+	asset="landstrip-landstrip-$target-$tag.tgz"
 	url="https://github.com/landstrip/landstrip/releases/download/$tag/$asset"
 	curl -fsSL "$url" -o "$TMP/$asset"
 	curl -fsSL "$url.sha256" -o "$TMP/$asset.sha256"
@@ -68,7 +68,7 @@ fetch_landstrip() {
 	}
 	mkdir "$TMP/landstrip-unpacked"
 	tar -xzf "$TMP/$asset" -C "$TMP/landstrip-unpacked"
-	[ -f "$TMP/landstrip-unpacked/landstrip" ] || {
+	[ -f "$TMP/landstrip-unpacked/package/bin/landstrip" ] || {
 		echo "install.sh: landstrip tarball has no landstrip binary" >&2
 		exit 1
 	}
@@ -86,7 +86,7 @@ done
 mkdir -p "$BIN" "$CONFIG"
 
 if [ "$LANDSTRIP_OK" -eq 1 ]; then
-	cp "$TMP/landstrip-unpacked/landstrip" "$BIN/landstrip"
+	cp "$TMP/landstrip-unpacked/package/bin/landstrip" "$BIN/landstrip"
 	chmod 755 "$BIN/landstrip"
 	echo "wrote $BIN/landstrip"
 fi
