@@ -39,6 +39,12 @@ INSTALL_HINT = (
 )
 
 PROXY_WAIT_SECONDS = 5
+# gpg-agent gives the child's bus to pinentry-gnome3. If the GNOME prompter is not
+# reachable there, pinentry falls back to curses on the child's tty (ADR 0002).
+GNOME_PROMPTER_RULE = (
+    "--call=org.gnome.keyring.SystemPrompter="
+    "org.gnome.keyring.internal.Prompter.*@/org/gnome/keyring/Prompter"
+)
 RUNNER_FLAGS = {*VALUE_FLAGS, "--no-sandbox", "--containers"}
 
 
@@ -292,6 +298,13 @@ def bus_upstream(env: dict[str, str]) -> str | None:
     return None
 
 
+def bus_rules(env: dict[str, str]) -> list[str]:
+    rules = ["--talk=org.freedesktop.secrets"]
+    if "GNOME" in env.get("XDG_CURRENT_DESKTOP", "").split(":"):
+        rules.append(GNOME_PROMPTER_RULE)
+    return rules
+
+
 @contextmanager
 def bus_proxy(env: dict[str, str], tmp: str) -> Iterator[str | None]:
     """Yield the child's session bus address, or None when the child gets no bus."""
@@ -319,7 +332,7 @@ def bus_proxy(env: dict[str, str], tmp: str) -> Iterator[str | None]:
     )
     try:
         proc = subprocess.Popen(
-            [exe, upstream, private, "--filter", "--talk=org.freedesktop.secrets"],
+            [exe, upstream, private, "--filter", *bus_rules(env)],
             env=env,
         )
     except OSError:

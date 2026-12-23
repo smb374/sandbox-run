@@ -419,6 +419,29 @@ class TestBusProxy(RunnerCase):
         self.assertEqual(self.records()[1]["dbus"], f"unix:path={private}")
         self.assertNotEqual(self.records()[1]["dbus"], raw)
 
+    def test_prompter_rule_only_on_gnome(self) -> None:
+        marker = self.fake_proxy()
+        secrets = "--talk=org.freedesktop.secrets"
+        prompter = (
+            "--call=org.gnome.keyring.SystemPrompter="
+            "org.gnome.keyring.internal.Prompter.*@/org/gnome/keyring/Prompter"
+        )
+        for desktop, rules in (
+            ("GNOME", [secrets, prompter]),
+            ("ubuntu:GNOME", [secrets, prompter]),
+            ("Hyprland", [secrets]),
+            ("", [secrets]),
+        ):
+            with self.subTest(desktop=desktop):
+                proc = self.run_runner(
+                    "--", "true",
+                    DBUS_SESSION_BUS_ADDRESS="unix:path=/nonexistent/raw-bus",
+                    XDG_CURRENT_DESKTOP=desktop,
+                )  # fmt: skip
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                flags = json.loads(marker.read_text())[2:]
+                self.assertEqual(flags, ["--filter", *rules])
+
     def test_proxy_stopped_on_exit(self) -> None:
         self.fake_proxy()
         proc = self.run_runner(
