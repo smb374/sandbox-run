@@ -405,23 +405,18 @@ class TestBusProxy(RunnerCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         upstream, private, *flags = json.loads(marker.read_text())
         self.assertEqual(upstream, raw)
-        self.assertEqual(flags, ["--filter", "--talk=org.freedesktop.secrets"])
+        self.assertEqual(flags[:2], ["--filter", "--talk=org.freedesktop.secrets"])
         self.assertEqual(self.records()[1]["dbus"], f"unix:path={private}")
         self.assertNotEqual(self.records()[1]["dbus"], raw)
 
-    def test_prompter_rule_only_on_gnome(self) -> None:
+    def test_prompter_rule_on_every_desktop(self) -> None:
         marker = self.fake_proxy()
         secrets = "--talk=org.freedesktop.secrets"
         prompter = (
             "--call=org.gnome.keyring.SystemPrompter="
             "org.gnome.keyring.internal.Prompter.*@/org/gnome/keyring/Prompter"
         )
-        for desktop, rules in (
-            ("GNOME", [secrets, prompter]),
-            ("ubuntu:GNOME", [secrets, prompter]),
-            ("Hyprland", [secrets]),
-            ("", [secrets]),
-        ):
+        for desktop in ("ubuntu:GNOME", "Hyprland", ""):
             with self.subTest(desktop=desktop):
                 proc = self.run_runner(
                     "--", "true",
@@ -430,7 +425,7 @@ class TestBusProxy(RunnerCase):
                 )  # fmt: skip
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 flags = json.loads(marker.read_text())[2:]
-                self.assertEqual(flags, ["--filter", *rules])
+                self.assertEqual(flags, ["--filter", secrets, prompter])
 
     def test_proxy_stopped_on_exit(self) -> None:
         self.fake_proxy()

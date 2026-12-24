@@ -44,6 +44,7 @@ GNOME_PROMPTER_RULE = (
     "--call=org.gnome.keyring.SystemPrompter="
     "org.gnome.keyring.internal.Prompter.*@/org/gnome/keyring/Prompter"
 )
+BUS_RULES = ["--talk=org.freedesktop.secrets", GNOME_PROMPTER_RULE]
 RUNNER_FLAGS = {*VALUE_FLAGS, "--no-sandbox", "--containers"}
 
 
@@ -283,13 +284,6 @@ def bus_upstream(env: dict[str, str]) -> str | None:
     return None
 
 
-def bus_rules(env: dict[str, str]) -> list[str]:
-    rules = ["--talk=org.freedesktop.secrets"]
-    if "GNOME" in env.get("XDG_CURRENT_DESKTOP", "").split(":"):
-        rules.append(GNOME_PROMPTER_RULE)
-    return rules
-
-
 @contextmanager
 def bus_proxy(env: dict[str, str], tmp: str) -> Iterator[str | None]:
     """Yield the child's session bus address, or None when the child gets no bus."""
@@ -317,7 +311,7 @@ def bus_proxy(env: dict[str, str], tmp: str) -> Iterator[str | None]:
     )
     try:
         proc = subprocess.Popen(
-            [exe, upstream, private, "--filter", *bus_rules(env)],
+            [exe, upstream, private, "--filter", *BUS_RULES],
             env=env,
         )
     except OSError:
